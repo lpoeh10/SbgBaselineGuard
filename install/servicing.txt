@@ -1,0 +1,8 @@
+﻿# 系统维护宿主名单（v2.9 判定反转）
+# 一行一个可执行文件名。只有名单里的程序被允许写受保护目录（还要同时满足微软签名）。
+# 想临时放行别的工具：SbgCli serving add xxx.exe
+# 想退回旧的“微软签名即放行”：SbgCli serving legacy on
+# 本文件为空则使用内置名单：
+#   msiexec.exe TrustedInstaller.exe TiWorker.exe drvinst.exe pnputil.exe dism.exe
+#   dismhost.exe wusa.exe poqexec.exe sfc.exe sfc_os.exe svchost.exe spoolsv.exe
+#   MpCmdRun.exe MsMpEng.exe

@@ -1,0 +1,71 @@
+;===========================================================================
+;  SbgFilter.inf  -  ??????? ? minifilter ????
+;
+;  Altitude 389980 ?? FSFilter Activity Monitor?360000-389999????
+;  ?? WdFilter(328010) ?????????????????
+;  ??????? DbFileGuard ? 389990?????????
+;===========================================================================
+[Version]
+signature="$WINDOWS NT$"
+Class=ActivityMonitor
+ClassGuid={b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
+Provider=%Provider%
+CatalogFile=SbgFilter.cat
+DriverVer=12/19/2026,1.0.0.0
+PnpLockDown=1
+
+[DestinationDirs]
+DefaultDestDir = 12
+SbgFilter.DriverFiles = 12
+
+; v2.51?E51?????????DefaultInstall ?? CopyFiles ????????
+; ??"??"????"?????"?0x2????? INF ???? install.ps1 ?????
+; ??????????????????????????????????
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+SbgFilter.sys = 1
+
+[DefaultInstall]
+OptionDesc = %ServiceDesc%
+CopyFiles = SbgFilter.DriverFiles
+
+[DefaultInstall.Services]
+AddService = %ServiceName%,,SbgFilter.Service
+
+[DefaultUninstall]
+DelFiles = SbgFilter.DriverFiles
+DelReg = SbgFilter.DelReg
+
+[DefaultUninstall.Services]
+DelService = %ServiceName%,0x200
+
+[SbgFilter.DriverFiles]
+SbgFilter.sys,,,0x100
+
+[SbgFilter.Service]
+DisplayName    = %ServiceDesc%
+ServiceType    = 2                  ; SERVICE_FILE_SYSTEM_DRIVER
+StartType      = 1                  ; v2.67(E121): system start, must match install.ps1 start=system
+ErrorControl   = 1
+ServiceBinary  = %12%\SbgFilter.sys
+LoadOrderGroup = FSFilter Activity Monitor
+AddReg         = SbgFilter.AddReg
+DependOnService = FltMgr
+
+[SbgFilter.AddReg]
+HKR,"Instances","DefaultInstance",0x00000000,"SbgDefaultInstance"
+HKR,"Instances\SbgDefaultInstance","Altitude",0x00000000,"389980"
+HKR,"Instances\SbgDefaultInstance","Flags",0x00010001,0
+
+[SbgFilter.DelReg]
+HKR,"Instances","DefaultInstance"
+HKR,"Instances\SbgDefaultInstance"
+
+[Strings]
+DiskName      = "Sbg Baseline Guard"
+Provider      = "Sbg Baseline Guard"
+ServiceName   = "SbgFilter"
+ServiceDesc   = "System Baseline Guard Minifilter"
+
