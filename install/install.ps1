@@ -16,7 +16,10 @@ param(
     [switch]$EnableTestSigning,
     [switch]$Uninstall,
     [switch]$SkipDriver,
-    [switch]$DemandStart      # 默认服务随系统自动启动(start=auto=2)；加这个才改成按需加载
+    [switch]$DemandStart,     # 默认服务随系统自动启动(start=auto=2)；加这个才改成按需加载
+    [switch]$SkipDisk,        # 不安装磁盘层写保护（SbgDiskFilter）；默认随装
+    [ValidateSet(0, 1, 2)][int]$DiskPolicy = 1,   # 磁盘层策略：1=拦截（默认，防彩虹猫） 2=审计 0=关
+    [ValidateSet(0, 1)][int]$DiskVolumeWrite = 1  # 裸卷写（\\.\C:）是否一并拦
 )
 
 $ErrorActionPreference = 'Stop'
@@ -79,6 +82,34 @@ if ($Uninstall) {
         Remove-Item -LiteralPath $drv -Force -ErrorAction SilentlyContinue
         if (Test-Path -LiteralPath $drv) {
             Write-Host "  驱动文件仍被占用：$drv（重启后再删，或手动 fltmc unload SbgFilter）" -ForegroundColor Yellow
+        }
+    }
+    if (-not $SkipDisk) {
+        # 磁盘层：先从两个设备安装类的 UpperFilters 里摘掉，再删服务与驱动文件，
+        # 否则驱动文件被内核占着删不掉，重启后还会按 start=boot 再上栈。
+        foreach ($clsId in '{4D36E967-E325-11CE-BFC1-08002BE10318}', '{71A27CDD-812A-11D0-BEC7-08002BE2092F}') {
+            $cp = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$clsId"
+            if (-not (Test-Path $cp)) { continue }
+            $v = (Get-ItemProperty -Path $cp -Name UpperFilters -ErrorAction SilentlyContinue).UpperFilters
+            if (-not $v) { continue }
+            $cur = @($v)
+            $new = @($cur | Where-Object { $_ -ne 'SbgDiskFilter' })
+            if ($new.Count -ne $cur.Count) {
+                if ($new.Count -eq 0) {
+                    Remove-ItemProperty -Path $cp -Name UpperFilters -ErrorAction SilentlyContinue
+                } else {
+                    Set-ItemProperty -Path $cp -Name UpperFilters -Value $new -Type MultiString
+                }
+                Write-Host "  已从类 UpperFilters 移除 SbgDiskFilter（$clsId）" -ForegroundColor Green
+            }
+        }
+        sc.exe stop SbgDiskFilter 2>$null | Out-Null
+        sc.exe delete SbgDiskFilter 2>$null | Out-Null
+        Remove-Item -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\SbgDiskFilter' -Recurse -Force -ErrorAction SilentlyContinue
+        $dSys = Join-Path $env:SystemRoot 'System32\drivers\SbgDiskFilter.sys'
+        Remove-Item -LiteralPath $dSys -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $dSys) {
+            Write-Host "  磁盘层驱动仍被占用：$dSys（重启后再删）" -ForegroundColor Yellow
         }
     }
     Start-Sleep -Milliseconds 500
@@ -505,6 +536,73 @@ if (Test-Path -LiteralPath $redir) {
     $ps1 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     if (-not (Test-Path -LiteralPath $ps1)) { $ps1 = 'powershell.exe' }
     & $ps1 -NoProfile -ExecutionPolicy Bypass -File $redir
+    Write-Host ''
+}
+
+#------------------------------ 磁盘层写保护（v2.0，默认随装） ------------------------------
+# 文件层 minifilter 一个回调都收不到 \\.\PhysicalDrive0 的裸写 —— 彩虹猫（MEMZ）覆盖 0 号扇区
+# 走的就是这条路。所以这里默认把 SbgDiskFilter 注册成 boot 启动的磁盘类上层过滤驱动：
+#   · 挂到 DiskDrive {4D36E967-...} 与 Volume {71A27CDD-...} 两个设备安装类的 UpperFilters
+#   · Start=0（SERVICE_BOOT_START）：class 上层过滤由磁盘类驱动在启动早期逐个 Attach，
+#     Start=1 的加载时机晚于这个窗口，表现为开机卡 logo、无蓝屏、无日志（2027-01-01 实测两次）
+#   · 只拦"带 FILE_OBJECT 的用户态裸写"，文件系统自己翻译的块写一律放行（VM 实测 331 次零误伤）
+# 默认 Policy=1（拦截）而不是 2（审计）：V2.0 对外承诺"防彩虹猫"，默认审计等于没防。
+# 想先观察一轮：安装时加 -DiskPolicy 2，或装完执行 SbgDiskCtl.exe audit。
+# 不想要这一层：加 -SkipDisk。
+if (-not $SkipDisk) {
+    $diskSys = Join-Path $bin 'SbgDiskFilter.sys'
+    if (-not (Test-Path -LiteralPath $diskSys)) {
+        Write-Host '  [跳过] 包内没有 SbgDiskFilter.sys，磁盘层未安装' -ForegroundColor Yellow
+    } else {
+        Write-Host '== 注册磁盘层写保护（防彩虹猫 / bootkit） ==' -ForegroundColor Cyan
+        $dSysDst = Join-Path $env:SystemRoot 'System32\drivers\SbgDiskFilter.sys'
+        Copy-Item -LiteralPath $diskSys -Destination $dSysDst -Force
+        Write-Host "  驱动 -> $dSysDst" -ForegroundColor Green
+        $dCtl = Join-Path $bin 'SbgDiskCtl.exe'
+        if (Test-Path -LiteralPath $dCtl) { Copy-Item -LiteralPath $dCtl -Destination (Join-Path $dest 'SbgDiskCtl.exe') -Force }
+
+        # 升级时要先摘干净旧服务，再按 boot 启动重建
+        sc.exe stop SbgDiskFilter 2>$null | Out-Null
+        sc.exe delete SbgDiskFilter 2>$null | Out-Null
+        Start-Sleep -Milliseconds 300
+        sc.exe create SbgDiskFilter type= kernel start= boot error= normal `
+            binPath= "\SystemRoot\System32\drivers\SbgDiskFilter.sys" `
+            DisplayName= "SbgBaselineGuard 磁盘层写保护" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            # 已存在 → 改成覆盖配置，别把安装打断
+            Write-Host ("  [提示] sc create 返回 {0}（服务已存在），改为更新配置" -f $LASTEXITCODE) -ForegroundColor Yellow
+            sc.exe config SbgDiskFilter start= boot binPath= "\SystemRoot\System32\drivers\SbgDiskFilter.sys" 2>$null | Out-Null
+        }
+        $dKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\SbgDiskFilter'
+        New-Item -Path $dKey -Force | Out-Null
+        Set-ItemProperty -Path $dKey -Name Start -Value 0 -Type DWord
+        Set-ItemProperty -Path $dKey -Name Type  -Value 1 -Type DWord
+        Write-Host '  服务 SbgDiskFilter 已注册（Start=0 boot 启动）' -ForegroundColor Green
+
+        foreach ($cls in @(
+            @{ Id = '{4D36E967-E325-11CE-BFC1-08002BE10318}'; Name = 'DiskDrive' },
+            @{ Id = '{71A27CDD-812A-11D0-BEC7-08002BE2092F}'; Name = 'Volume' })) {
+            $cp = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$($cls.Id)"
+            if (-not (Test-Path $cp)) { continue }
+            $cur = @()
+            $v = (Get-ItemProperty -Path $cp -Name UpperFilters -ErrorAction SilentlyContinue).UpperFilters
+            if ($v) { $cur = @($v) }
+            if ($cur -notcontains 'SbgDiskFilter') {
+                # 追加到末尾 = 挂在最上层，别的过滤驱动仍在下面
+                Set-ItemProperty -Path $cp -Name UpperFilters -Value (@($cur) + @('SbgDiskFilter')) -Type MultiString
+                Write-Host ("  {0} UpperFilters += SbgDiskFilter（重启后上栈）" -f $cls.Name) -ForegroundColor Green
+            } else {
+                Write-Host ("  {0} UpperFilters 已包含 SbgDiskFilter" -f $cls.Name) -ForegroundColor Green
+            }
+        }
+
+        New-Item -Path "$dKey\Parameters" -Force | Out-Null
+        New-ItemProperty -Path "$dKey\Parameters" -Name 'Policy' -PropertyType DWord -Value $DiskPolicy -Force | Out-Null
+        New-ItemProperty -Path "$dKey\Parameters" -Name 'VolumeWrite' -PropertyType DWord -Value $DiskVolumeWrite -Force | Out-Null
+        $pl = if ($DiskPolicy -eq 1) { '拦截' } elseif ($DiskPolicy -eq 2) { '审计（只记不拦）' } else { '关闭' }
+        Write-Host ("  策略 Policy={0}（{1}），裸卷写 VolumeWrite={2}" -f $DiskPolicy, $pl, $DiskVolumeWrite) -ForegroundColor Green
+        Write-Host '  重启后生效；被拦的应用可用 SbgDiskCtl.exe allow <镜像名> 放行' -ForegroundColor DarkGray
+    }
     Write-Host ''
 }
 

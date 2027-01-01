@@ -298,6 +298,41 @@ if (Test-Path -LiteralPath 'C:\SbgData\stage') {
     Say '    已删除 C:\SbgData\stage（v2.13 驱动暂存区）'
 }
 
+# ---------- 3.6 摘掉磁盘层写保护 SbgDiskFilter（v2.0 随装，必须有对应卸载） ----------
+# 顺序不能反：先从两个设备安装类的 UpperFilters 里摘掉，再删服务与驱动文件。
+# 只删服务不动 UpperFilters 的话，下次开机磁盘类驱动仍按名字去 Attach，找不到驱动会报设备错误。
+Say '[2.6/6] 卸载磁盘层写保护 SbgDiskFilter'
+$removedCls = 0
+foreach ($clsId in '{4D36E967-E325-11CE-BFC1-08002BE10318}', '{71A27CDD-812A-11D0-BEC7-08002BE2092F}') {
+    $cp = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$clsId"
+    if (-not (Test-Path $cp)) { continue }
+    $v = (Get-ItemProperty -Path $cp -Name UpperFilters -ErrorAction SilentlyContinue).UpperFilters
+    if (-not $v) { continue }
+    $cur = @($v)
+    $new = @($cur | Where-Object { $_ -ne 'SbgDiskFilter' })
+    if ($new.Count -ne $cur.Count) {
+        if ($new.Count -eq 0) {
+            Remove-ItemProperty -Path $cp -Name UpperFilters -ErrorAction SilentlyContinue
+        } else {
+            Set-ItemProperty -Path $cp -Name UpperFilters -Value $new -Type MultiString
+        }
+        $removedCls++
+        $nm = if ($clsId -match '4D36E967') { 'DiskDrive' } else { 'Volume' }
+        Say "    已从 $nm 的 UpperFilters 移除 SbgDiskFilter"
+    }
+}
+if ($removedCls -eq 0) { Say '    设备安装类里没有 SbgDiskFilter，跳过' }
+& "$S32\sc.exe" stop SbgDiskFilter 2>$null | Out-Null
+& "$S32\sc.exe" delete SbgDiskFilter 2>$null | Out-Null
+Remove-Item -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\SbgDiskFilter' -Recurse -Force -ErrorAction SilentlyContinue
+$dDisk = Join-Path $drvDir 'SbgDiskFilter.sys'
+if (Test-Path -LiteralPath $dDisk) {
+    Remove-Item -LiteralPath $dDisk -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $dDisk) {
+        Say '    [i] 磁盘层驱动仍被内核占用，重启后会自动释放（已摘出设备栈，不会再加回来）'
+    } else { Say '    已删除 SbgDiskFilter.sys' }
+}
+
 # ---------- 4. 删服务登记 ----------
 Say '[3/6] 删除服务登记'
 foreach ($n in @('SbgFilter', 'SbgBaselineGuard')) {

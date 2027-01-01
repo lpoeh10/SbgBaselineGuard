@@ -14,7 +14,7 @@
 #define MyAppName       "系统基线保护器"
 #define MyAppShort      "SbgBaselineGuard"
 #define MyAppVersion    "2.0"
-#define MyAppBuild      "3000"
+#define MyAppBuild      "3001"
 #define MyAppPublisher  "Doubao Security Tools"
 #define PayloadDir      "..\build\setup\payload"
 
@@ -24,10 +24,10 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion} (build {#MyAppBuild})
 AppPublisher={#MyAppPublisher}
-VersionInfoVersion=2.0.0.3000
+VersionInfoVersion=2.0.0.3001
 VersionInfoDescription={#MyAppName} 安装程序
 VersionInfoProductName={#MyAppName}
-VersionInfoProductVersion=2.0.0.3000
+VersionInfoProductVersion=2.0.0.3001
 DefaultDirName={autopf}\SbgBaselineGuard
 DisableDirPage=yes
 DefaultGroupName={#MyAppName}
