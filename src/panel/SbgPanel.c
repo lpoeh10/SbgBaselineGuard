@@ -44,6 +44,11 @@ static void BusCopyStrN(wchar_t* dst, size_t cch, const wchar_t* src, size_t src
 #define WM_DPICHANGED 0x02E0
 #endif
 
+/* v2.0：应用图标（高清盾牌）——资源编号 1，来自 build\res\sbg.rc /
+   build\setup\sbg.ico（16 档尺寸，含 36/45/54/72/90/108 这些整像素档，
+   面板按实际像素尺寸取图标，取得到就不缩放，边缘是原生清晰度） */
+#define IDI_SBGAPP 1
+
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -200,6 +205,7 @@ static void EnsureOnScreen(HWND h)
 /*============================================================================
   像素级绘图工具（直接操作 DIB 位，天然抗锯齿）
 ============================================================================*/
+static int gClipX0 = 0, gClipY0 = 0, gClipX1 = 1 << 30, gClipY1 = 1 << 30;   /* 软件裁剪（像素直写不受 GDI 裁剪区约束） */
 static void BlendPixel(int x, int y, COLORREF c, double a)
 {
     BYTE* p;
@@ -207,6 +213,7 @@ static void BlendPixel(int x, int y, COLORREF c, double a)
 
     if (a <= 0.0) return;
     if (a > 1.0) a = 1.0;
+    if (x < gClipX0 || y < gClipY0 || x >= gClipX1 || y >= gClipY1) return;
     if (x < 0 || y < 0 || x >= gW || y >= gH) return;
 
     p = (BYTE*)gBits + (size_t)y * (size_t)gW * 4 + (size_t)x * 4;
@@ -352,14 +359,14 @@ static void MakeFonts(void)
     if (fVal)   DeleteObject(fVal);
     if (fPill)  DeleteObject(fPill);
 
-    fH1    = MkFont(L"Microsoft YaHei UI", D(21), FW_SEMIBOLD);
-    fHero  = MkFont(L"Microsoft YaHei UI", D(19), FW_SEMIBOLD);
-    fBody  = MkFont(L"Microsoft YaHei UI", D(13), FW_NORMAL);
-    fBodyB = MkFont(L"Microsoft YaHei UI", D(13), FW_SEMIBOLD);
-    fSmall = MkFont(L"Microsoft YaHei UI", D(12), FW_NORMAL);
-    fLabel = MkFont(L"Microsoft YaHei UI", D(12), FW_NORMAL);
+    fH1    = MkFont(L"Microsoft YaHei UI", D(22), FW_SEMIBOLD);
+    fHero  = MkFont(L"Microsoft YaHei UI", D(20), FW_SEMIBOLD);
+    fBody  = MkFont(L"Microsoft YaHei UI", D(14), FW_NORMAL);
+    fBodyB = MkFont(L"Microsoft YaHei UI", D(14), FW_SEMIBOLD);
+    fSmall = MkFont(L"Microsoft YaHei UI", D(13), FW_NORMAL);
+    fLabel = MkFont(L"Microsoft YaHei UI", D(13), FW_NORMAL);
     fVal   = MkFont(L"Segoe UI",          D(26), FW_SEMIBOLD);
-    fPill  = MkFont(L"Microsoft YaHei UI", D(11), FW_SEMIBOLD);
+    fPill  = MkFont(L"Microsoft YaHei UI", D(12), FW_SEMIBOLD);
 }
 
 static void EnsureBuffer(int w, int h)
@@ -600,16 +607,14 @@ static void SetModeByUser(ULONG mode)
     SBG_CFG_SET cfg;
 
     if (mode == SBG_MODE_MAINTENANCE) {
-        /* v2.74（C01 根因）：维护模式只是"临时窗口"，只能用 openwin.txt 表达。
-           原来这里 PersistMode(mode) 会把 mode=1 写进持久配置，服务重启/重载后
-           gMode 恒为 1，到期算回密封又被配置顶回维护 —— 临时解锁变成永久解锁。
-           所以窗口期之内持久策略统一写密封（3），到期由服务按 openwin 收回。
-           v2.74j（B7）：窗口写失败就干脆不解锁（宁可没动静，也不要状态对不上）。 */
+        /* 维护 = 只开 30 分钟窗口（openwin.txt），绝不改持久 mode=。
+           v2.74 的坑：窗口期把持久 mode 写成维护，到期配置又把人顶回维护 → 永久解锁。
+           现在什么都不写，窗口一到期服务按「窗口 > 配置」自己回落，
+           自然回到用户上次选定的密封或审批。 */
         if (!WriteOpenExpiry((ULONGLONG)time(NULL) + 1800)) {
-            SetHint(L"切换失败：解锁窗口文件写不进去（权限不足或被占用）");
+            SetHint(L"切换失败：维护窗口文件写不进去（权限不足或被占用）");
             return;
         }
-        PersistMode(SBG_MODE_SEALED);
     } else {
         SBG_STATS st;
         BOOL wasMaint = FALSE;
@@ -1055,63 +1060,1714 @@ static void DecideAll(long target)
     SetHint(target == SBG_SLOT_APPROVED ? L"已全部批准" : L"已全部拒绝");
 }
 
+
+/*============================================================================
+  v2.9 界面总成：左侧导航（首页 / 防护中心 / 防护工具）
+
+  动效参数按微软 Fluent Motion / Timing-and-easing 官方文档：
+    * 标准时长：83 / 167 / 250 / 333 ms
+    * 进入场景：cubic-bezier(0,0,0,1)  —— 快进慢出（本文件用 1-(1-t)^5 近似）
+    * 已有元素移动：cubic-bezier(0.55,0.55,0,1) —— 本文件用 smoothstep 近似
+    * 悬停反馈 167ms；点击反馈 50ms 以内（按下即变色，不等抬手）
+
+  三条硬约束继续保持：不设背景刷 + 全量离屏 DIB + 数据没变不重绘。
+  新增：动画只在"真的在动"的时候跑 30fps 定时器，静止时零重绘。
+============================================================================*/
+#include <dwmapi.h>
+#pragma comment(lib, "dwmapi.lib")
+
+/*---------------------------- 追加配色 -----------------------------------*/
+#define C_NAV         RGB(250, 251, 253)
+#define C_NAV_HOT     RGB(241, 244, 249)
+#define C_SEP         RGB(233, 236, 242)
+#define C_HILITE      RGB(232, 240, 254)
+
+/*---------------------------- 动作 ID（续） -------------------------------*/
+#define ACT_NAV       20    /* param = 0/1/2 导航到首页/防护中心/防护工具 */
+#define ACT_SEALPAGE  21    /* 进入封章校验页 */
+#define ACT_BACK      22    /* 封章页返回防护工具 */
+#define ACT_MAINT_IN  23
+#define ACT_MAINT_OUT 24
+#define ACT_VERIFY    25    /* param 0=快速校验 1=完全校验 */
+#define ACT_LOGFILE   26
+#define ACT_UNLOCK    27    /* 临时解锁 30 分钟 */
+#define ACT_LOCKNOW   28
+#define ACT_TOOLS_TOGGLE 29 /* 展开/收起「防护工具」分组 */
+
+#define TIMER_ANIM    2
+
+#define PG_HOME       0
+#define PG_CENTER     1
+#define PG_TOOLS      2
+#define PG_SEAL       3
+#define PG_TRUSTED    4
+
+/*---------------------------- 新增全局 -----------------------------------*/
+static HFONT fTitle, fNav, fNum, fNumS, fTiny, fMono, fNumBig;
+
+static int        gPage = PG_HOME;
+static int        gNavSel = 0;
+static ULONGLONG  gPageT0;            /* 页面切换起点（ms） */
+static ULONGLONG  gNow;               /* 本帧时间基准 */
+static ULONGLONG  gHoverSince;
+static ULONGLONG  gPressSince;
+static double     gHoverA;            /* 当前悬停元素进度 0..1 */
+static double     gPressA;            /* 按下闪光 0..1 */
+static double     gFade = 1.0;        /* 整页淡入进度 */
+static int        gShiftY;            /* 整页上移/下移（DIP 像素） */
+
+static int        gNumFrom[4];
+static int        gNumTo[4];
+static ULONGLONG  gNumT0;
+
+static int        gSealTab;           /* 0=快速校验 1=完全校验 */
+static int        gMaintOn;           /* 维护模式：openwin 窗口仍然有效 */
+static int        gMaintRemain;       /* 维护剩余秒数（0 = 没在维护） */
+
+static HANDLE     gVerProc;           /* 正在跑的校验进程 */
+static int        gVerKind;
+static ULONGLONG  gVerT0;
+static int        gVerDone = -1;      /* -1 未跑过，0 成功，其它=失败 */
+
+/*============================================================================
+  小工具
+============================================================================*/
+static double Clamp01(double t) { return t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t); }
+
+/* cubic-bezier(0,0,0,1)：起步最快、尾部急停 —— 进入场景用 */
+static double EaseIn(double t) { t = Clamp01(t); return 1.0 - pow(1.0 - t, 5.0); }
+
+/* cubic-bezier(0.55,0.55,0,1) 的近似：已有元素位移用 */
+static double EaseStd(double t) { t = Clamp01(t); return t * t * (3.0 - 2.0 * t); }
+
+static double Prog(ULONGLONG t0, int ms)
+{
+    if (!t0) return 1.0;
+    if (gNow <= t0) return 0.0;
+    return Clamp01((double)(gNow - t0) / (double)ms);
+}
+
+static COLORREF Mix(COLORREF a, COLORREF b, double t)
+{
+    t = Clamp01(t);
+    return RGB((int)(GetRValue(a) + (GetRValue(b) - GetRValue(a)) * t + 0.5),
+               (int)(GetGValue(a) + (GetGValue(b) - GetGValue(a)) * t + 0.5),
+               (int)(GetBValue(a) + (GetBValue(b) - GetBValue(a)) * t + 0.5));
+}
+
+/* 整页淡入：把颜色往背景色上拉 */
+static COLORREF FC(COLORREF c)
+{
+    if (gFade >= 0.999) return c;
+    return Mix(C_BG, c, gFade);
+}
+
+static void MakeFonts2(void)
+{
+    if (gDibDC) SelectObject(gDibDC, GetStockObject(DEFAULT_GUI_FONT));
+    if (fTitle) DeleteObject(fTitle);
+    if (fNav)   DeleteObject(fNav);
+    if (fNum)   DeleteObject(fNum);
+    if (fNumS)  DeleteObject(fNumS);
+    if (fTiny)  DeleteObject(fTiny);
+    if (fMono)  DeleteObject(fMono);
+    if (fNumBig) DeleteObject(fNumBig);
+
+    fTitle = MkFont(L"Microsoft YaHei UI", D(24), FW_SEMIBOLD);
+    fNav   = MkFont(L"Microsoft YaHei UI", D(14), FW_NORMAL);
+    fNum   = MkFont(L"Segoe UI Variable Display", D(42), FW_SEMIBOLD);
+    fNumS  = MkFont(L"Segoe UI", D(12), FW_NORMAL);
+    fTiny  = MkFont(L"Microsoft YaHei UI", D(11), FW_NORMAL);
+    fMono  = MkFont(L"Consolas", D(13), FW_NORMAL);
+    fNumBig = MkFont(L"Segoe UI Variable Display", D(58), FW_SEMIBOLD);
+}
+
+/*============================================================================
+  线性图标（用像素级抗锯齿画，避免 GDI 直线锯齿）
+============================================================================*/
+static void StrokeLine(int x0, int y0, int x1, int y1, int r, COLORREF c)
+{
+    int dx = x1 - x0, dy = y1 - y0;
+    int n = (dx < 0 ? -dx : dx) > (dy < 0 ? -dy : dy) ? (dx < 0 ? -dx : dx) : (dy < 0 ? -dy : dy);
+    int i;
+
+    if (n <= 0) { Dot(NULL, x0, y0, r, c); return; }
+    for (i = 0; i <= n * 2; i++) {
+        double t = (double)i / (double)(n * 2);
+        Dot(NULL, x0 + (int)(dx * t + (dx >= 0 ? 0.5 : -0.5)),
+                  y0 + (int)(dy * t + (dy >= 0 ? 0.5 : -0.5)), r, c);
+    }
+}
+
+static void IconDraw(int id, RECT r, COLORREF c)
+{
+    int cx = (r.left + r.right) / 2;
+    int cy = (r.top + r.bottom) / 2;
+    int w = r.right - r.left;
+    int h = r.bottom - r.top;
+    int q = D(2);            /* 线宽半径 */
+
+    switch (id) {
+    case 0:   /* 首页：房屋（宽屋顶 + 房身） */
+        StrokeLine(r.left + w / 8, cy - h / 10, cx, r.top + h / 10, D(3), c);
+        StrokeLine(cx, r.top + h / 10, r.right - w / 8, cy - h / 10, D(3), c);
+        StrokeLine(r.left + w / 4, cy - h / 10, r.left + w / 4, r.bottom - h / 6, D(3), c);
+        StrokeLine(r.right - w / 4, cy - h / 10, r.right - w / 4, r.bottom - h / 6, D(3), c);
+        StrokeLine(r.left + w / 4, r.bottom - h / 6, r.right - w / 4, r.bottom - h / 6, D(3), c);
+        break;
+    case 1:   /* 盾牌 */
+        StrokeLine(cx, r.top + h / 10, r.left + w / 6, r.top + h / 4, q, c);
+        StrokeLine(cx, r.top + h / 10, r.right - w / 6, r.top + h / 4, q, c);
+        StrokeLine(r.left + w / 6, r.top + h / 4, r.left + w / 6, cy + h / 8, q, c);
+        StrokeLine(r.right - w / 6, r.top + h / 4, r.right - w / 6, cy + h / 8, q, c);
+        StrokeLine(r.left + w / 6, cy + h / 8, cx, r.bottom - h / 10, q, c);
+        StrokeLine(r.right - w / 6, cy + h / 8, cx, r.bottom - h / 10, q, c);
+        break;
+    case 2:   /* 工具：三档滑杆 */
+        StrokeLine(r.left + w / 6, r.top + h / 4, r.right - w / 6, r.top + h / 4, q, c);
+        Dot(NULL, cx + w / 6, r.top + h / 4, D(4), c);
+        StrokeLine(r.left + w / 6, cy, r.right - w / 6, cy, q, c);
+        Dot(NULL, cx - w / 6, cy, D(4), c);
+        StrokeLine(r.left + w / 6, r.bottom - h / 4, r.right - w / 6, r.bottom - h / 4, q, c);
+        Dot(NULL, cx + w / 12, r.bottom - h / 4, D(4), c);
+        break;
+    case 3:   /* 日志：纸张 + 三条线 */
+        StrokeLine(r.left + w / 4, r.top + h / 8, r.left + w / 4, r.bottom - h / 8, q, c);
+        StrokeLine(r.right - w / 4, r.top + h / 8, r.right - w / 4, r.bottom - h / 8, q, c);
+        StrokeLine(r.left + w / 4, r.top + h / 8, r.right - w / 4, r.top + h / 8, q, c);
+        StrokeLine(r.left + w / 4, r.bottom - h / 8, r.right - w / 4, r.bottom - h / 8, q, c);
+        StrokeLine(r.left + w / 3, cy - h / 6, r.right - w / 3, cy - h / 6, q, c);
+        StrokeLine(r.left + w / 3, cy + h / 6, r.right - w / 2, cy + h / 6, q, c);
+        break;
+    default:  /* 封章：圆 + 钩 */
+        StrokeLine(cx - w / 5, cy + h / 12, cx - w / 14, cy + h / 4, q, c);
+        StrokeLine(cx - w / 14, cy + h / 4, cx + w / 4, cy - h / 4, q, c);
+        break;
+    }
+}
+
+/*============================================================================
+  卡片 / 按钮（带悬停抬升与按下反馈）
+============================================================================*/
+static void CardHover(HDC dc, RECT rc, int rad, COLORREF fill, COLORREF border,
+                      BOOL shadow, BOOL hot)
+{
+    RECT q = rc;
+    double a = hot ? gHoverA : 0.0;
+    COLORREF bd = border;
+
+    if (a > 0.001) {
+        int lift = (int)(a * 2.0 + 0.5);
+        RECT sh;
+        OffsetRect(&q, 0, -lift);
+        bd = Mix(border, C_ACCENT, 0.22 * a);
+        sh.left = q.left; sh.top = q.top + 1;
+        sh.right = q.right; sh.bottom = q.bottom + 1 + lift;
+        FillRound(dc, sh, rad, C_SHADOW);
+    }
+    if (shadow) {
+        int k;
+        for (k = 3; k >= 1; k--) {
+            RECT s = q;
+            OffsetRect(&s, 0, D(k));
+            FillRound(dc, s, rad, Mix(C_BG, C_SHADOW, gFade));
+        }
+    }
+    FillRound(dc, q, rad, bd);
+    {
+        RECT in = q;
+        InflateRect(&in, -1, -1);
+        FillRound(dc, in, rad > 1 ? rad - 1 : 1, fill);
+    }
+}
+
+static void DrawButton(HDC dc, RECT rc, const wchar_t* text, BOOL primary,
+                       BOOL hot, int act, int param)
+{
+    int rad = D(8);
+    double a = hot ? gHoverA : 0.0;
+    COLORREF fill, fg, border;
+
+    if (primary) {
+        fill = Mix(C_ACCENT, C_ACCENT_D, a);
+        if (gPressA > 0.0) fill = Mix(fill, RGB(18, 52, 150), gPressA * 0.6);
+        border = fill;
+        fg = RGB(255, 255, 255);
+    } else {
+        fill = Mix(C_CARD, C_HILITE, a);
+        if (gPressA > 0.0) fill = Mix(fill, RGB(214, 226, 250), gPressA * 0.8);
+        border = Mix(C_BORDER, C_ACCENT, 0.35 * a);
+        fg = C_TEXT;
+    }
+    Card(dc, rc, rad, FC(fill), FC(border), FALSE);
+    Txt(dc, primary ? fBodyB : fBody, FC(fg), rc, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (act != ACT_NONE) AddHit(rc, act, param);
+}
+
+static void DrawPill(HDC dc, int x, int y, int h, const wchar_t* text,
+                     COLORREF fg, COLORREF bg)
+{
+    RECT r;
+    int w = TxtW(dc, fPill, text) + D(18);
+
+    r.left = x; r.top = y; r.right = x + w; r.bottom = y + h;
+    FillRound(dc, r, h / 2, FC(bg));
+    Txt(dc, fPill, FC(fg), r, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+static int PillW(HDC dc, const wchar_t* text) { return TxtW(dc, fPill, text) + D(18); }
+
+/* 呼吸点：待审批 > 0 时用来提示"有人在等你批" */
+static void PulseDot(int cx, int cy, int r, COLORREF c, double phase)
+{
+    double k = 0.5 + 0.5 * sin(phase * 6.2832);
+    Dot(NULL, cx, cy, r, c);
+    Dot(NULL, cx, cy, r + (int)(k * D(4) + 0.5), Mix(C_BG, c, 0.16 + 0.10 * (1.0 - k)));
+}
+
+/*============================================================================
+  维护模式（停掉用户态服务 + 文件过滤驱动）
+============================================================================*/
+static void SysPath(const wchar_t* leaf, wchar_t* out, size_t cch)
+{
+    wchar_t sys[MAX_PATH];
+    GetSystemDirectoryW(sys, MAX_PATH);
+    _snwprintf_s(out, cch, _TRUNCATE, L"%s\\%s", sys, leaf);
+}
+
+/* 返回 0 = 成功；-1 = 起不来；-2 = 超时 */
+static int RunTool(const wchar_t* exe, const wchar_t* args, int waitMs)
+{
+    wchar_t cmd[1024];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    DWORD wr, code = 0;
+
+    _snwprintf_s(cmd, 1024, _TRUNCATE, L"\"%s\" %s", exe, args);
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+        return -1;
+    wr = WaitForSingleObject(pi.hProcess, (DWORD)waitMs);
+    if (wr == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return -2;
+    }
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int)code;
+}
+
+/*============================================================================
+  维护模式：30 分钟窗口（openwin.txt 的 expiry），到期由服务自动回到上次持久模式
+============================================================================*/
+/* 读 sbgconfig.ini 里持久化的 mode=（面板只在非维护状态下改它） */
+static ULONG ReadCfgMode(void)
+{
+    wchar_t f[MAX_PATH], buf[256];
+    FILE* fp = NULL;
+    ULONG m = SBG_MODE_SEALED;
+
+    _snwprintf_s(f, MAX_PATH, _TRUNCATE, L"%s\\sbgconfig.ini", gDir);
+    if (_wfopen_s(&fp, f, L"r, ccs=UTF-8") == 0 && fp) {
+        while (fgetws(buf, 256, fp)) {
+            wchar_t* p = buf;
+            while (*p == L' ' || *p == L'\t') p++;
+            if (_wcsnicmp(p, L"mode=", 5) == 0) { m = (ULONG)_wtoi(p + 5); break; }
+        }
+        fclose(fp);
+    }
+    if (m != SBG_MODE_SEALED && m != SBG_MODE_NORMAL) m = SBG_MODE_SEALED;
+    return m;
+}
+
+static const wchar_t* ModeName(ULONG m)
+{
+    return (m == SBG_MODE_NORMAL) ? L"审批模式" : L"密封模式";
+}
+
+/* 维护剩余秒数：0 = 没在维护 */
+static void MaintLoad(void)
+{
+    ULONGLONG exp = ReadOpenExpiry();
+    ULONGLONG now = (ULONGLONG)time(NULL);
+
+    gMaintOn = (exp > now) ? 1 : 0;
+    gMaintRemain = gMaintOn ? (int)(exp - now) : 0;
+}
+
+static void FmtRemain(wchar_t* out, size_t cch, int sec)
+{
+    if (sec < 0) sec = 0;
+    _snwprintf_s(out, cch, _TRUNCATE, L"%02d:%02d", sec / 60, sec % 60);
+}
+
+static void MaintEnter(void)
+{
+    ULONG back = ReadCfgMode();
+    wchar_t hint[220];
+
+    SetModeByUser(SBG_MODE_MAINTENANCE);
+    MaintLoad();
+    if (!gMaintOn) return;                     /* SetModeByUser 已经把失败原因放进 hint */
+    _snwprintf_s(hint, 220, _TRUNCATE, L"已进入维护 30 分钟，到期自动回到%s", ModeName(back));
+    SetHint(hint);
+    InvalidateRect(gHwnd, NULL, FALSE);
+}
+
+static void MaintExit(void)
+{
+    ULONG back = ReadCfgMode();
+    wchar_t hint[220];
+
+    SetModeByUser(back);
+    MaintLoad();
+    _snwprintf_s(hint, 220, _TRUNCATE, L"已退出维护，恢复为%s", ModeName(back));
+    SetHint(hint);
+    InvalidateRect(gHwnd, NULL, FALSE);
+}
+
+/*============================================================================
+  封章校验（走 SbgCli.exe，面板只发起、只回读注册表）
+============================================================================*/
+static void StartVerify(int full)
+{
+    wchar_t cli[MAX_PATH];
+    wchar_t cmd[1024];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+
+    if (gVerProc) { SetHint(L"上一次校验还没跑完，稍等"); return; }
+
+    _snwprintf_s(cli, MAX_PATH, _TRUNCATE, L"%s\\SbgCli.exe", gDir);
+    if (GetFileAttributesW(cli) == INVALID_FILE_ATTRIBUTES) {
+        SetHint(L"找不到 SbgCli.exe，没法发起校验");
+        return;
+    }
+    _snwprintf_s(cmd, 1024, _TRUNCATE,
+                 full ? L"\"%s\" seal tree verify full" : L"\"%s\" seal tree quick", cli);
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        SetHint(L"校验进程起不来（权限不足？）");
+        return;
+    }
+    CloseHandle(pi.hThread);
+    gVerProc = pi.hProcess;
+    gVerKind = full ? 1 : 0;
+    gVerT0 = gNow;
+    gVerDone = -2;                        /* -2 = 正在跑 */
+    SetHint(full ? L"完全校验已开始：会挨个算 \\Windows 全树" : L"快速校验已开始：只查最近变动");
+}
+
+static void PollVerify(void)
+{
+    DWORD code = 0;
+
+    if (!gVerProc) return;
+    if (WaitForSingleObject(gVerProc, 0) != WAIT_OBJECT_0) return;
+    GetExitCodeProcess(gVerProc, &code);
+    CloseHandle(gVerProc);
+    gVerProc = NULL;
+    gVerDone = (code == 0) ? 0 : (int)code;
+    if (code == 0) SetHint(gVerKind ? L"完全校验完成，结果已刷新" : L"快速校验完成，结果已刷新");
+    else           SetHint(L"校验返回失败，详情可看 SbgService.log");
+}
+
+/*============================================================================
+  侧边导航
+============================================================================*/
+static const wchar_t* NavName(int i)
+{
+    static const wchar_t* n[3] = { L"首页", L"防护中心", L"防护工具" };
+    return (i >= 0 && i < 3) ? n[i] : L"";
+}
+
+static int NavW(void) { return D(196); }
+
+/* 粗线段（用四边形填充，避免小尺寸下的锯齿圆点串） */
+static void ThickSeg(HDC hdc, int x0, int y0, int x1, int y1, int t, COLORREF c)
+{
+    double dx = (double)(x1 - x0), dy = (double)(y1 - y0);
+    double len = sqrt(dx * dx + dy * dy);
+    double nx, ny;
+    POINT q[4];
+    HBRUSH b, ob;
+    HPEN op;
+
+    if (len < 1.0) return;
+    nx = -dy / len * (t / 2.0);
+    ny = dx / len * (t / 2.0);
+    q[0].x = (LONG)(x0 + nx); q[0].y = (LONG)(y0 + ny);
+    q[1].x = (LONG)(x1 + nx); q[1].y = (LONG)(y1 + ny);
+    q[2].x = (LONG)(x1 - nx); q[2].y = (LONG)(y1 - ny);
+    q[3].x = (LONG)(x0 - nx); q[3].y = (LONG)(y0 - ny);
+    b = CreateSolidBrush(c);
+    ob = (HBRUSH)SelectObject(hdc, b);
+    op = (HPEN)SelectObject(hdc, GetStockObject(NULL_PEN));
+    Polygon(hdc, q, 4);
+    SelectObject(hdc, op);
+    SelectObject(hdc, ob);
+    DeleteObject(b);
+}
+
+/* 盾牌六边形：cx/cy 中心，hw 半宽，ht 半高，k 缩放 */
+static void ShieldPoly(HDC hdc, int cx, int cy, int hw, int ht, COLORREF c)
+{
+    POINT p[6];
+    HBRUSH b, ob;
+
+    p[0].x = cx;            p[0].y = cy - ht;
+    p[1].x = cx + hw;       p[1].y = cy - (int)(ht * 0.60);
+    p[2].x = cx + hw;       p[2].y = cy + (int)(ht * 0.10);
+    p[3].x = cx;            p[3].y = cy + ht;
+    p[4].x = cx - hw;       p[4].y = cy + (int)(ht * 0.10);
+    p[5].x = cx - hw;       p[5].y = cy - (int)(ht * 0.60);
+    b = CreateSolidBrush(c);
+    ob = (HBRUSH)SelectObject(hdc, b);
+    Polygon(hdc, p, 6);
+    SelectObject(hdc, ob);
+    DeleteObject(b);
+}
+
+/* 纯 GDI 圆角填充：用于离屏位图（FillRound 直接写主画布像素，不能用在别的 DC 上） */
+static void FillRoundGdi(HDC hdc, RECT rc, int rad, COLORREF fill)
+{
+    HBRUSH br = CreateSolidBrush(fill);
+    HBRUSH ob = (HBRUSH)SelectObject(hdc, br);
+    HPEN   op = (HPEN)SelectObject(hdc, GetStockObject(NULL_PEN));
+
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, rad * 2, rad * 2);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(br);
+}
+
+/* 品牌标志：优先用资源里的高清盾牌图标（按实际像素尺寸取，取得到就不缩放，
+   边缘是原生清晰度）；只有资源缺失时才退回下面这套 4 倍超采样 GDI 画法。
+   v2.0：gBrandIcon 按 (w,h) 缓存，DPI 变了才重新取一次。 */
+static HICON gBrandIcon;
+static int   gBrandW, gBrandH;
+
+static void DrawBrandMark(HDC dc, RECT rc)
+{
+    const int ss = 4;
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    HDC mdc;
+    HBITMAP bmp, old;
+    RECT mr = { 0, 0, w * ss, h * ss };
+    int cx, cy, hw, ht;
+    RECT hl;
+
+    if (w <= 0 || h <= 0) return;
+
+    if (!gBrandIcon || gBrandW != w || gBrandH != h) {
+        if (gBrandIcon) { DestroyIcon(gBrandIcon); gBrandIcon = NULL; }
+        gBrandIcon = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDI_SBGAPP),
+                                       IMAGE_ICON, w, h, LR_DEFAULTCOLOR);
+        gBrandW = w;
+        gBrandH = h;
+    }
+    if (gBrandIcon) {
+        DrawIconEx(dc, rc.left, rc.top, gBrandIcon, w, h, 0, NULL, DI_NORMAL);
+        return;
+    }
+
+    cx = mr.right / 2; cy = mr.bottom / 2;
+    hw = (int)(mr.right * 0.30); ht = (int)(mr.bottom * 0.34);
+    mdc = CreateCompatibleDC(dc);
+    bmp = CreateCompatibleBitmap(dc, mr.right, mr.bottom);
+    old = (HBITMAP)SelectObject(mdc, bmp);
+
+    { /* 底：与侧栏同色，圆角外的部分自动融合 */
+        HBRUSH b = CreateSolidBrush(C_NAV);
+        FillRect(mdc, &mr, b);
+        DeleteObject(b);
+    }
+    FillRoundGdi(mdc, mr, (int)(mr.right * 0.26), C_ACCENT);
+    hl = mr; hl.bottom = (int)(mr.bottom * 0.46);
+    FillRoundGdi(mdc, hl, (int)(mr.right * 0.26), Mix(C_ACCENT, RGB(255, 255, 255), 0.18));
+
+    ShieldPoly(mdc, cx, cy, hw, ht, RGB(255, 255, 255));
+    ShieldPoly(mdc, cx, cy, (int)(hw * 0.62), (int)(ht * 0.64), C_ACCENT);
+    ThickSeg(mdc, cx - (int)(hw * 0.30), cy + (int)(ht * 0.02),
+                   cx - (int)(hw * 0.04), cy + (int)(ht * 0.30),
+                   (int)(w * ss * 0.10), RGB(255, 255, 255));
+    ThickSeg(mdc, cx - (int)(hw * 0.04), cy + (int)(ht * 0.30),
+                   cx + (int)(hw * 0.40), cy - (int)(ht * 0.24),
+                   (int)(w * ss * 0.10), RGB(255, 255, 255));
+
+    SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, NULL);
+    StretchBlt(dc, rc.left, rc.top, w, h, mdc, 0, 0, mr.right, mr.bottom, SRCCOPY);
+
+    SelectObject(mdc, old);
+    DeleteObject(bmp);
+    DeleteDC(mdc);
+}
+
+/*============================================================================
+  侧栏：首页 / 防护中心 / 防护工具（可展开：防护日志、封章校验）
+============================================================================*/
+static int gToolsOpen = 1;              /* 分组是否展开 */
+static ULONGLONG gToolsT0;              /* 展开/收起动画起点 */
+
+static double ToolsA(void)
+{
+    double t = EaseStd(Prog(gToolsT0, 180));
+    return gToolsOpen ? t : 1.0 - t;
+}
+
+static void Chevron(HDC dc, int cx, int cy, BOOL open, COLORREF c)
+{
+    if (open) {
+        ThickSeg(dc, cx - D(5), cy - D(2), cx, cy + D(3), D(2), c);
+        ThickSeg(dc, cx, cy + D(3), cx + D(5), cy - D(2), D(2), c);
+    } else {
+        ThickSeg(dc, cx - D(2), cy - D(5), cx + D(3), cy, D(2), c);
+        ThickSeg(dc, cx + D(3), cy, cx - D(2), cy + D(5), D(2), c);
+    }
+}
+
+static void RenderSidebar(HDC dc, int W, int H)
+{
+    RECT r;
+    HBRUSH br;
+    int i, y;
+    double a;
+
+    r.left = 0; r.top = 0; r.right = NavW(); r.bottom = H;
+    br = CreateSolidBrush(C_NAV);
+    FillRect(dc, &r, br);
+    DeleteObject(br);
+    r.left = NavW() - D(1); r.right = NavW();
+    br = CreateSolidBrush(C_SEP);
+    FillRect(dc, &r, br);
+    DeleteObject(br);
+
+    /* 品牌区（4 倍超采样绘制，边缘平滑） */
+    {
+        RECT mark = { D(20), D(22), D(20) + D(36), D(22) + D(36) };
+        RECT t1 = { mark.right + D(12), D(22), NavW() - D(12), D(42) };
+        RECT t2 = { mark.right + D(12), D(42), NavW() - D(12), D(60) };
+
+        DrawBrandMark(dc, mark);
+        Txt(dc, fBodyB, C_TEXT, t1, L"系统基线保护器", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        Txt(dc, fTiny, C_MUTED, t2, L"BaselineGuard", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    /*---------------- 一级导航 ----------------*/
+    y = D(100);
+    for (i = 0; i < 3; i++) {
+        RECT it = { D(12), y, NavW() - D(12), y + D(42) };
+        RECT ic = { it.left + D(12), y + D(11), it.left + D(31), y + D(31) };
+        RECT tx = { ic.right + D(11), y, it.right - D(30), y + D(42) };
+        BOOL inGroup = (i == 2) && (gPage == PG_TOOLS || gPage == PG_SEAL);
+        BOOL cur = (i == 0 && gPage == PG_HOME) || (i == 1 && gPage == PG_CENTER) || (i == 2 && inGroup && !gToolsOpen);
+        BOOL grp = (i == 2);
+        BOOL hot = (gHover >= 0) &&
+                   ((grp && gHits[gHover].act == ACT_TOOLS_TOGGLE) ||
+                    (!grp && gHits[gHover].act == ACT_NAV && gHits[gHover].param == i));
+        COLORREF fg = cur ? C_ACCENT : (inGroup ? C_ACCENT : C_TEXT);
+
+        if (cur) {
+            FillRound(dc, it, D(8), Mix(C_CARD, C_HILITE, 1.0));
+            {
+                RECT bar = { it.left, y + D(11), it.left + D(3), y + D(31) };
+                FillRound(dc, bar, D(2), C_ACCENT);
+            }
+        } else if (hot) {
+            FillRound(dc, it, D(8), C_NAV_HOT);
+        }
+        IconDraw(i, ic, fg == C_ACCENT ? C_ACCENT : C_SUB);
+        Txt(dc, (cur || inGroup) ? fBodyB : fNav, fg, tx, NavName(i),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        if (i == 2) {
+            BOOL chot = (gHover >= 0 && gHits[gHover].act == ACT_TOOLS_TOGGLE);
+            Chevron(dc, it.right - D(18), y + D(21), gToolsOpen,
+                    chot ? C_TEXT : C_MUTED);
+            AddHit(it, ACT_TOOLS_TOGGLE, 0);
+        } else {
+            AddHit(it, ACT_NAV, i);
+        }
+        y += D(46);
+    }
+
+    /*---------------- 二级：防护日志 / 封章校验（展开高度带动画） ----------------*/
+    a = ToolsA();
+    if (a > 0.01) {
+        int top = D(238);
+        int ch = (int)(D(34) * a);
+        int saved = SaveDC(dc);
+        RECT clip = { 0, top, NavW(), top + (int)(D(102) * a) };
+
+        IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
+        for (i = 0; i < 3; i++) {
+            static const int kPage[3] = { PG_TOOLS, PG_SEAL, PG_TRUSTED };
+            static const wchar_t* kName[3] = { L"防护日志", L"封章校验", L"可信进程" };
+            int page = kPage[i];
+            BOOL cur = (gPage == page);
+            BOOL hot = (gHover >= 0 && gHits[gHover].act == ACT_NAV && gHits[gHover].param == 2 + i);
+            RECT it = { D(26), top + i * D(34), NavW() - D(12), top + i * D(34) + ch };
+            RECT tx = { it.left + D(14), it.top, it.right - D(10), it.bottom };
+
+            if (cur) {
+                FillRound(dc, it, D(7), Mix(C_CARD, C_HILITE, 1.0));
+                {
+                    RECT bar = { it.left, it.top + D(8), it.left + D(2), it.bottom - D(8) };
+                    FillRound(dc, bar, D(1), C_ACCENT);
+                }
+            } else if (hot) {
+                FillRound(dc, it, D(7), C_NAV_HOT);
+            }
+            Txt(dc, cur ? fBodyB : fSmall, cur ? C_ACCENT : C_SUB, tx, kName[i],
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            AddHit(it, ACT_NAV, 2 + i);
+        }
+        RestoreDC(dc, saved);
+    }
+
+    /*---------------- 底部：服务状态 + 版本号 ----------------*/
+    {
+        RECT pill = { D(14), H - D(72), NavW() - D(14), H - D(40) };
+        RECT tx;
+        const wchar_t* s = gMaintOn ? L"维护中" : (gServiceUp ? L"服务运行中" : L"服务未连接");
+        COLORREF dotc = gMaintOn ? C_AMBER : (gServiceUp ? C_GREEN : C_RED);
+        COLORREF bg = gMaintOn ? C_AMBER_BG : (gServiceUp ? C_GREEN_BG : C_RED_BG);
+        COLORREF fg = gMaintOn ? C_AMBER : (gServiceUp ? C_GREEN : C_RED);
+
+        FillRound(dc, pill, D(8), bg);
+        if (gServiceUp || gMaintOn)
+            PulseDot(pill.left + D(16), (pill.top + pill.bottom) / 2, D(4), dotc,
+                     (double)(gNow % 2000) / 2000.0);
+        else
+            Dot(NULL, pill.left + D(16), (pill.top + pill.bottom) / 2, D(4), dotc);
+
+        tx.left = pill.left + D(28); tx.top = pill.top;
+        tx.right = pill.right - D(8); tx.bottom = pill.bottom;
+        Txt(dc, fTiny, fg, tx, s, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        {
+            RECT rv2 = { D(16), H - D(36), NavW() - D(14), H - D(10) };
+            Txt(dc, fTiny, C_MUTED, rv2, L"V2.0", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+}
+
+/*============================================================================
+  页头
+============================================================================*/
+static void RenderHead(HDC dc, RECT c, const wchar_t* title, const wchar_t* sub)
+{
+    RECT r1 = { c.left, c.top, c.right - D(240), c.top + D(34) };
+    RECT r2 = { c.left, c.top + D(34), c.right - D(200), c.top + D(56) };
+    RECT r3 = { c.right - D(230), c.top + D(4), c.right, c.top + D(30) };
+    wchar_t tail[160], rem[16];
+    ULONG mode = gBus ? gBus->Stats.Mode : SBG_MODE_SEALED;
+
+    Txt(dc, fTitle, FC(C_TEXT), r1, title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (sub && sub[0])
+        Txt(dc, fBody, FC(C_SUB), r2, sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    if (gMaintOn) {
+        FmtRemain(rem, 16, gMaintRemain);
+        _snwprintf_s(tail, 160, _TRUNCATE, L"维护中 %s", rem);
+    } else if (!gServiceUp)          wcsncpy_s(tail, 160, L"服务未连接", _TRUNCATE);
+    else if (mode == SBG_MODE_SEALED) wcsncpy_s(tail, 160, L"密封模式", _TRUNCATE);
+    else if (mode == SBG_MODE_NORMAL) wcsncpy_s(tail, 160, L"审批模式", _TRUNCATE);
+    else if (mode == SBG_MODE_AUDIT)  wcsncpy_s(tail, 160, L"审计模式", _TRUNCATE);
+    else                              wcsncpy_s(tail, 160, L"临时解锁", _TRUNCATE);
+
+    Txt(dc, fSmall, gMaintOn ? C_AMBER : (gServiceUp ? C_MUTED : C_RED), r3, tail,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+}
+
+/*============================================================================
+  首页：四张数据卡 + 模式横幅（只有显示，没有任何开关）
+============================================================================*/
+static int TweenedNum(int i)
+{
+    double t = EaseIn(Prog(gNumT0, 250));
+    int a = gNumFrom[i], b = gNumTo[i];
+    return a + (int)((double)(b - a) * t + ((b >= a) ? 0.5 : -0.5));
+}
+static void RenderHome(HDC dc, RECT c)
+{
+    static const wchar_t* label[4] = { L"拦截", L"批准", L"拒绝", L"可信进程" };
+    static const wchar_t* cap[4]   = { L"密封下当场拒绝", L"审批通过后放行",
+                                       L"审批拒绝或超时", L"已登记可信进程" };
+    COLORREF vc[4];
+    ULONG v[4];
+    ULONG mode = gBus ? gBus->Stats.Mode : SBG_MODE_SEALED;
+    ULONG pend = gBus ? gBus->Stats.PendingCount : 0;
+    int gap = D(14), i;
+    int top = c.top + D(58) + gShiftY;
+    int topH = D(252);
+    int rest, cw, y2;
+
+    v[0] = gBus ? gBus->Stats.SealedBlocked : 0;
+    v[1] = gBus ? gBus->Stats.TotalAllowed  : 0;
+    v[2] = gBus ? gBus->Stats.TotalDenied + gBus->Stats.TotalTimedOut : 0;
+    v[3] = gBus ? gBus->Stats.TrustedPids    : 0;
+    vc[0] = C_ACCENT; vc[1] = C_GREEN; vc[2] = C_RED; vc[3] = C_BLUE_SOFT;
+
+    /*---------------- 第一排：防护模式（大）+ 待审批 ----------------*/
+    {
+        RECT cd = { c.left, top, c.left + (c.right - c.left) * 60 / 100 - gap / 2, top + topH };
+        const wchar_t* mt;
+        const wchar_t* md;
+        COLORREF mc;
+        RECT rl, rt, rd2, rc2;
+        wchar_t rem[16];
+        int off;
+
+        if (gMaintOn) {
+            mt = L"维护模式"; mc = C_AMBER;
+            md = L"暂停一切防护，适用于安装应用或更新系统";
+        } else if (mode == SBG_MODE_SEALED) {
+            mt = L"密封模式"; mc = C_GREEN;
+            md = L"阻止一切对系统文件和关键注册表项的修改";
+        } else if (mode == SBG_MODE_NORMAL) {
+            mt = L"审批模式"; mc = C_ACCENT;
+            md = L"通知用户手动批准读写请求";
+        } else if (mode == SBG_MODE_AUDIT) {
+            mt = L"审计模式"; mc = C_AMBER;
+            md = L"只记录不拦截";
+        } else {
+            mt = L"临时解锁"; mc = C_AMBER;
+            md = L"限时放开写入";
+        }
+
+        /* 内容整体垂直居中，卡片再高也不会悬在半空 */
+        {
+            int blockH = D(24) + D(6) + D(50) + D(6) + D(44);
+            if (gMaintOn) blockH += D(32);
+            off = cd.top + (topH - blockH) / 2;
+            if (off < cd.top + D(20)) off = cd.top + D(20);
+        }
+
+        CardHover(dc, cd, D(16), FC(C_CARD), FC(C_BORDER), TRUE, FALSE);
+
+        rl.left = cd.left + D(24); rl.top = off;
+        rl.right = cd.right - D(24); rl.bottom = rl.top + D(24);
+        Txt(dc, fSmall, FC(C_MUTED), rl, L"防护模式", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        PulseDot(cd.left + D(30), rl.bottom + D(34), D(7), FC(mc), (double)(gNow % 2600) / 2600.0);
+
+        rt.left = cd.left + D(50); rt.top = rl.bottom + D(6);
+        rt.right = cd.right - D(24); rt.bottom = rt.top + D(50);
+        Txt(dc, fTitle, FC(C_TEXT), rt, mt, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        rd2.left = cd.left + D(24); rd2.top = rt.bottom + D(6);
+        rd2.right = cd.right - D(24); rd2.bottom = rd2.top + D(44);
+        Txt(dc, fBody, FC(C_SUB), rd2, md, DT_LEFT | DT_TOP | DT_WORDBREAK);
+
+        if (gMaintOn) {
+            wchar_t line[128];
+            FmtRemain(rem, 16, gMaintRemain);
+            swprintf_s(line, 128, L"剩余 %s · 到期自动回到%s", rem, ModeName(ReadCfgMode()));
+            rc2.left = cd.left + D(24); rc2.top = rd2.bottom + D(8);
+            rc2.right = cd.right - D(24); rc2.bottom = rc2.top + D(24);
+            Txt(dc, fBody, FC(C_AMBER), rc2, line, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+
+    {
+        RECT cd = { c.left + (c.right - c.left) * 60 / 100 + gap / 2, top, c.right, top + topH };
+        RECT rl, rn, rd2;
+        int off = cd.top + (topH - D(126)) / 2;
+
+        CardHover(dc, cd, D(16), FC(C_CARD), FC(pend ? C_AMBER : C_BORDER), TRUE, FALSE);
+
+        rl.left = cd.left + D(24); rl.top = off;
+        rl.right = cd.right - D(24); rl.bottom = off + D(24);
+        Txt(dc, fSmall, FC(C_MUTED), rl, L"待审批", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        if (pend) PulseDot(cd.left + D(30), rl.bottom + D(36), D(7), FC(C_AMBER), (double)(gNow % 1600) / 1600.0);
+        else Dot(NULL, cd.left + D(30), rl.bottom + D(36), D(6), FC(C_MUTED));
+
+        rn.left = cd.left + D(48); rn.top = rl.bottom;
+        rn.right = cd.right - D(20); rn.bottom = rn.top + D(76);
+        {
+            wchar_t num[24];
+            swprintf_s(num, 24, L"%lu", pend);
+            SelectObject(dc, fNumBig);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, FC(pend ? C_AMBER : C_MUTED));
+            DrawTextW(dc, num, -1, &rn, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+        }
+
+        rd2.left = cd.left + D(24); rd2.top = rn.bottom + D(2);
+        rd2.right = cd.right - D(24); rd2.bottom = rd2.top + D(24);
+        Txt(dc, fSmall, FC(C_SUB), rd2,
+            pend ? L"有写入等待裁决，去防护工具里批准或拒绝" : L"当前没有挂起的写入",
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    /*---------------- 第二排：四张统计卡（2×2，左标签右大数字） ----------------*/
+    y2 = top + topH + gap;
+    rest = c.bottom - D(4) - y2;
+    {
+        int gap2 = D(14);
+        int rh = (rest - gap2) / 2;
+
+        if (rh < D(112)) rh = D(112);
+        cw = (c.right - c.left - gap2) / 2;
+
+        for (i = 0; i < 4; i++) {
+            RECT cd, rl, rv2, rf, rd;
+            int col = i % 2, row = i / 2;
+            int cyMid;
+
+            cd.left = c.left + col * (cw + gap2);
+            cd.top = y2 + row * (rh + gap2);
+            cd.right = cd.left + cw;
+            cd.bottom = cd.top + rh;
+            CardHover(dc, cd, D(14), FC(C_CARD), FC(C_BORDER), TRUE, FALSE);
+
+            cyMid = (cd.top + cd.bottom) / 2;
+
+            rd.left = cd.left + D(24); rd.top = cyMid - D(31);
+            rd.right = rd.left + D(10); rd.bottom = rd.top + D(10);
+            Dot(NULL, (rd.left + rd.right) / 2, (rd.top + rd.bottom) / 2, D(5), FC(vc[i]));
+
+            rl.left = cd.left + D(44); rl.top = cyMid - D(31);
+            rl.right = cd.right - D(150); rl.bottom = rl.top + D(26);
+            Txt(dc, fBodyB, FC(C_TEXT), rl, label[i], DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+            rf.left = cd.left + D(44); rf.top = rl.bottom + D(2);
+            rf.right = cd.right - D(150); rf.bottom = rf.top + D(24);
+            Txt(dc, fSmall, FC(C_MUTED), rf, cap[i],
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            rv2.left = cd.right - D(148); rv2.top = cyMid - D(46);
+            rv2.right = cd.right - D(24); rv2.bottom = cyMid + D(46);
+            {
+                wchar_t num[24];
+                swprintf_s(num, 24, L"%d", TweenedNum(i));
+                SelectObject(dc, fNumBig);
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, FC(vc[i]));
+                DrawTextW(dc, num, -1, &rv2,
+                          DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+
+            AddHit(cd, ACT_NAV, -1 - i);        /* 占位：只做悬停反馈 */
+        }
+    }
+}
+/*============================================================================
+  防护中心：密封 / 审批 / 维护 三张卡（名称 + 状态 + 一句话解释）
+============================================================================*/
+static void RenderCenter(HDC dc, RECT c)
+{
+    int gap = D(16);
+    int top = c.top + D(58) + gShiftY;
+    int cw = (c.right - c.left - gap * 2) / 3;
+    int avail = c.bottom - D(4) - top;
+    int h = (avail > D(340)) ? avail : D(340);
+    ULONG mode = gBus ? gBus->Stats.Mode : SBG_MODE_SEALED;
+    int i;
+    struct {
+        int   id;
+        const wchar_t* name;
+        const wchar_t* desc;
+        const wchar_t* btn;
+        COLORREF accent;
+        int   act;
+        int   param;
+    } card[3];
+
+    card[0].id = SBG_MODE_SEALED;  card[0].name = L"密封模式";
+    card[0].desc = L"阻止一切对系统文件和关键注册表项的修改";
+    card[0].btn = L"切换到密封"; card[0].accent = C_GREEN;
+    card[0].act = ACT_SETMODE; card[0].param = SBG_MODE_SEALED;
+
+    card[1].id = SBG_MODE_NORMAL;  card[1].name = L"审批模式";
+    card[1].desc = L"通知用户手动批准读写请求";
+    card[1].btn = L"切换到审批"; card[1].accent = C_ACCENT;
+    card[1].act = ACT_SETMODE; card[1].param = SBG_MODE_NORMAL;
+
+    card[2].id = -1;               card[2].name = L"维护模式";
+    card[2].desc = L"暂停一切防护，适用于安装应用或更新系统，长期使用可能面临风险";
+    card[2].btn = L"进入维护（30 分钟）"; card[2].accent = C_AMBER;
+    card[2].act = ACT_MAINT_IN; card[2].param = 0;
+
+    for (i = 0; i < 3; i++) {
+        RECT cd = { c.left + i * (cw + gap), top, c.left + i * (cw + gap) + cw, top + h };
+        BOOL cur = (i == 2) ? (gMaintOn != 0) : (!gMaintOn && gServiceUp && mode == (ULONG)card[i].id);
+        BOOL hot = (gHover >= 0 && gHits[gHover].act == card[i].act);
+        RECT ric, rname, rpill, rdesc, rbtn, rnote;
+        wchar_t state[96];
+        int iconBox = D(56);
+        int off, blockH;
+
+        CardHover(dc, cd, D(16), FC(C_CARD), cur ? FC(card[i].accent) : FC(C_BORDER), TRUE, hot);
+
+        blockH = iconBox + D(18) + D(34) + D(10) + D(26) + D(18) + D(48);
+        off = cd.top + D(24) + ((cd.bottom - D(96)) - cd.top - D(24) - blockH) / 2;
+        if (off < cd.top + D(24)) off = cd.top + D(24);
+
+        ric.left = cd.left + D(24); ric.top = off;
+        ric.right = ric.left + iconBox; ric.bottom = ric.top + iconBox;
+        FillRound(dc, ric, D(14), FC(Mix(C_CARD, card[i].accent, 0.10)));
+        {
+            RECT g = { ric.left + D(15), ric.top + D(15), ric.right - D(15), ric.bottom - D(15) };
+            IconDraw(i == 2 ? 2 : 1, g, FC(card[i].accent));
+        }
+
+        rname.left = cd.left + D(24); rname.top = ric.bottom + D(18);
+        rname.right = cd.right - D(24); rname.bottom = rname.top + D(34);
+        Txt(dc, fHero, FC(C_TEXT), rname, card[i].name, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        if (i == 2) {
+            if (gMaintOn) {
+                wchar_t rem[16];
+                FmtRemain(rem, 16, gMaintRemain);
+                swprintf_s(state, 96, L"维护中 %s", rem);
+            } else {
+                wcsncpy_s(state, 96, gServiceUp ? L"未启用" : L"状态未知", _TRUNCATE);
+            }
+        } else {
+            if (!gServiceUp) wcsncpy_s(state, 96, L"状态未知", _TRUNCATE);
+            else             wcsncpy_s(state, 96, cur ? L"当前模式" : L"未启用", _TRUNCATE);
+        }
+
+        rpill.left = cd.left + D(24); rpill.top = rname.bottom + D(10);
+        rpill.right = cd.right - D(24); rpill.bottom = rpill.top + D(26);
+        DrawPill(dc, rpill.left, rpill.top,
+                 D(24), state,
+                 cur ? RGB(255, 255, 255) : C_MUTED,
+                 cur ? card[i].accent : C_TRACK);
+
+        rdesc.left = cd.left + D(24); rdesc.top = rpill.bottom + D(18);
+        rdesc.right = cd.right - D(24); rdesc.bottom = cd.bottom - D(96);
+        Txt(dc, fBody, FC(C_SUB), rdesc, card[i].desc, DT_LEFT | DT_TOP | DT_WORDBREAK);
+
+        rnote.left = cd.left + D(24); rnote.top = cd.bottom - D(96);
+        rnote.right = cd.right - D(24); rnote.bottom = cd.bottom - D(68);
+        if (i == 2) {
+            Txt(dc, fTiny, FC(C_MUTED), rnote,
+                gMaintOn ? L"到期自动回到上次的防护模式" : L"30 分钟后自动回到上次的防护模式",
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+
+        rbtn.left = cd.left + D(24); rbtn.top = cd.bottom - D(60);
+        rbtn.right = cd.right - D(24); rbtn.bottom = cd.bottom - D(24);
+        if (i == 2 && gMaintOn) {
+            DrawButton(dc, rbtn, L"立即退出维护", FALSE, hot, ACT_MAINT_OUT, 0);
+        } else if (cur) {
+            Txt(dc, fSmall, FC(card[i].accent), rbtn, L"已在生效", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            DrawButton(dc, rbtn, card[i].btn, i != 2, hot, card[i].act, card[i].param);
+        }
+        AddHit(cd, card[i].act, card[i].param);
+    }
+}
+
+/*============================================================================
+  防护日志列表（卡片网格，支持滚动、待审批就地批准/拒绝；不再显示 PID）
+============================================================================*/
+static int RenderLogList(HDC dc, RECT area, BOOL compact)
+{
+    int gap = D(12);
+    int minW = compact ? D(268) : D(300);
+    /* v2.91：cardH 原来 96 / 104，但卡内第四行（返回 错误 19 / 放行说明）从 D(84)
+       起画、本身要 D(20)，再加 D(6) 底边距 = 至少 D(110)。原来第四行被卡片底边
+       切掉一半——VM 实测就是这个"内容显示不完"。按行位重算高度。 */
+    int cardH = compact ? D(112) : D(120);
+    int cols, cw, rows, contentH, i;
+    int w = area.right - area.left;
+
+    cols = (w + gap) / (minW + gap);
+    if (cols < 1) cols = 1;
+    if (cols > 3) cols = 3;
+    cw = (w - gap * (cols - 1)) / cols;
+
+    rows = (gViewCount + cols - 1) / cols;
+    contentH = rows > 0 ? rows * (cardH + gap) - gap : 0;
+    gContentH = contentH;
+
+    if (gScroll > contentH - (area.bottom - area.top)) gScroll = contentH - (area.bottom - area.top);
+    if (gScroll < 0) gScroll = 0;
+
+    if (gViewCount == 0) {
+        RECT e = { area.left, area.top, area.right, area.top + D(88) };
+        RECT t1, t2;
+
+        Card(dc, e, D(10), FC(C_CARD), FC(C_BORDER), FALSE);
+        t1.left = e.left + D(20); t1.top = e.top + D(16);
+        t1.right = e.right - D(20); t1.bottom = e.top + D(42);
+        Txt(dc, fBodyB, FC(C_TEXT), t1, L"还没有事件", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        t2.left = e.left + D(20); t2.top = e.top + D(42);
+        t2.right = e.right - D(20); t2.bottom = e.top + D(74);
+        Txt(dc, fSmall, FC(C_SUB), t2,
+            L"用第三方程序（记事本也算）往 C:\\Windows\\System32 存一个文件，这里立刻会出现一条记录。",
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        return contentH;
+    }
+
+    {
+        HRGN rgn = CreateRectRgn(area.left, area.top, area.right, area.bottom);
+        SelectClipRgn(dc, rgn);
+
+        for (i = 0; i < gViewCount; i++) {
+            int r = i / cols, col = i % cols;
+            RECT cd;
+            RECT r1, r3, r4;
+            const wchar_t* stext;
+            COLORREF sfg, sbg;
+            VIEWITEM* it = &gView[i];
+
+            cd.left = area.left + col * (cw + gap);
+            cd.top = area.top + r * (cardH + gap) - gScroll;
+            cd.right = cd.left + cw;
+            cd.bottom = cd.top + cardH;
+            if (cd.bottom < area.top - D(4) || cd.top > area.bottom + D(4)) continue;
+
+            Card(dc, cd, D(10), FC(C_CARD), FC(C_BORDER), FALSE);
+
+            r1.left = cd.left + D(14); r1.top = cd.top + D(12);
+            r1.right = cd.right - D(70); r1.bottom = cd.top + D(34);
+            Txt(dc, fBodyB, FC(C_TEXT), r1, LeafOf(it->img), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            {
+                RECT rt = { cd.right - D(68), cd.top + D(12), cd.right - D(14), cd.top + D(34) };
+                wchar_t clk[16];
+                FmtClock(it->ts, clk, 16);
+                Txt(dc, fSmall, FC(C_MUTED), rt, clk, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            }
+
+            StateLook(it->state, &stext, &sfg, &sbg);
+            DrawPill(dc, cd.left + D(14), cd.top + D(38), D(22), stext, sfg, sbg);
+            {
+                RECT ro = { cd.left + D(14) + PillW(dc, stext) + D(8), cd.top + D(38),
+                            cd.right - D(14), cd.top + D(60) };
+                wchar_t op[96];
+                if (it->count > 1) swprintf_s(op, 96, L"%s · %lu 次", OpName(it->op), it->count);
+                else               swprintf_s(op, 96, L"%s", OpName(it->op));
+                Txt(dc, fSmall, FC(C_SUB), ro, op, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+
+            r3.left = cd.left + D(14); r3.top = cd.top + D(62);
+            r3.right = cd.right - D(14); r3.bottom = cd.top + D(82);
+            Txt(dc, fSmall, FC(C_SUB), r3, it->path[0] ? it->path : L"(无路径)",
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+
+            r4.left = cd.left + D(14); r4.top = cd.top + D(84);
+            r4.right = cd.right - D(14); r4.bottom = cd.bottom - D(6);
+            if (it->kind == 1) {
+                RECT ra, rd2;
+                int bw2 = D(58), bh2 = D(24);
+
+                rd2.left = cd.right - D(14) - bw2;
+                rd2.top = cd.top + D(80);
+                rd2.right = rd2.left + bw2;
+                rd2.bottom = rd2.top + bh2;
+                DrawButton(dc, rd2, L"拒绝", FALSE, FALSE, ACT_DENY, it->slot);
+
+                ra.right = rd2.left - D(8); ra.left = ra.right - bw2;
+                ra.top = rd2.top; ra.bottom = rd2.bottom;
+                DrawButton(dc, ra, L"批准", TRUE, FALSE, ACT_APPROVE, it->slot);
+
+                r4.right = ra.left - D(8);
+                Txt(dc, fSmall, FC(C_AMBER), r4, L"等待裁决", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            } else {
+                if (it->state == SBG_SLOT_DENIED)
+                    Txt(dc, fSmall, FC(C_MUTED), r4, L"返回 错误 19（介质受写保护）",
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                else if (it->state == SBG_SLOT_AUTO)
+                    Txt(dc, fSmall, FC(C_BLUE_SOFT), r4, L"可信进程 / 白名单放行",
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                else
+                    Txt(dc, fSmall, FC(C_MUTED), r4, L"已记录", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
+        }
+
+        SelectClipRgn(dc, NULL);
+        DeleteObject(rgn);
+
+        if (contentH > (area.bottom - area.top)) {
+            int viewH = area.bottom - area.top;
+            int trackX = area.right - D(4);
+            int thumbH = viewH * viewH / contentH;
+            int thumbY;
+            RECT tr, th;
+
+            if (thumbH < D(30)) thumbH = D(30);
+            thumbY = area.top + (viewH - thumbH) * gScroll / (contentH - viewH);
+            tr.left = trackX; tr.top = area.top; tr.right = trackX + D(4); tr.bottom = area.top + viewH;
+            FillRound(dc, tr, D(2), C_TRACK);
+            th.left = trackX; th.top = thumbY; th.right = trackX + D(4); th.bottom = thumbY + thumbH;
+            FillRound(dc, th, D(2), RGB(190, 196, 206));
+        }
+    }
+    return contentH;
+}
+
+/*============================================================================
+  可信进程页：数据来自服务下发的 trusted-procs.tsv（name/reason/signer/path）
+  设计口径（Microsoft Learn《集合和列表》《滚动查看器控件》）：
+    文本型项、单列纵向堆叠、每项行为一致；滚动条 Auto（仅溢出时出现）。
+============================================================================*/
+#define TRUST_LIST_MAX 300
+
+typedef struct _PTRUST {
+    wchar_t Name[64];
+    wchar_t Signer[96];
+    wchar_t Path[180];
+    int     Reason;
+} PTRUST;
+
+static PTRUST    gTrust[TRUST_LIST_MAX];
+static int       gTrustCount;
+static ULONGLONG gTrustAt;
+
+static void LoadTrustList(void)
+{
+    wchar_t p[MAX_PATH], line[560];
+    FILE* f;
+    int n = 0;
+
+    if (gTrustAt && gNow - gTrustAt < 3000) return;      /* 3 秒内不重复读盘 */
+    gTrustAt = gNow ? gNow : 1;
+
+    /* 优先读 ProgramData（密封模式下服务写不进安装目录），退回安装目录兼容旧版 */
+    p[0] = 0;
+    if (GetEnvironmentVariableW(L"ProgramData", p, MAX_PATH) && p[0]) {
+        wcscat_s(p, MAX_PATH, L"\\SbgBaselineGuard\\trusted-procs.tsv");
+    }
+    f = p[0] ? _wfopen(p, L"r, ccs=UTF-8") : NULL;
+    if (!f) {
+        _snwprintf_s(p, MAX_PATH, _TRUNCATE, L"%s\\trusted-procs.tsv", gDir);
+        f = _wfopen(p, L"r, ccs=UTF-8");
+    }
+    if (!f) { gTrustCount = 0; return; }
+
+    while (n < TRUST_LIST_MAX && fgetws(line, 560, f)) {
+        wchar_t* ctx = NULL, *s;
+
+        if (line[0] == L'#') continue;
+        s = wcstok_s(line, L"\t\r\n", &ctx);
+        if (!s || !s[0]) continue;
+        ZeroMemory(&gTrust[n], sizeof(gTrust[n]));
+        wcsncpy_s(gTrust[n].Name, 64, s, _TRUNCATE);
+        s = wcstok_s(NULL, L"\t\r\n", &ctx);
+        gTrust[n].Reason = s ? _wtoi(s) : 0;
+        s = wcstok_s(NULL, L"\t\r\n", &ctx);
+        if (s) wcsncpy_s(gTrust[n].Signer, 96, s, _TRUNCATE);
+        s = wcstok_s(NULL, L"\t\r\n", &ctx);
+        if (s) wcsncpy_s(gTrust[n].Path, 180, s, _TRUNCATE);
+        n++;
+    }
+    fclose(f);
+    gTrustCount = n;
+}
+
+static const wchar_t* TrustReasonName(int r)
+{
+    switch (r) {
+    case 1:  return L"厂商白名单";
+    case 2:  return L"系统维护宿主";
+    case 3:  return L"微软签名";
+    default: return L"缓存放行";
+    }
+}
+
+static COLORREF TrustReasonColor(int r)
+{
+    switch (r) {
+    case 1:  return C_GREEN;
+    case 2:  return C_ACCENT;
+    case 3:  return C_BLUE_SOFT;
+    default: return C_SUB;
+    }
+}
+
+static HRGN gTrustClipRgn = NULL;
+
+static void RenderTrusted(HDC dc, RECT c)
+{
+    int top = c.top + D(58) + gShiftY;
+    int rowH = D(76), gap = D(10);
+    RECT rcount, list;
+    int areaH, total, maxScroll, y, i;
+
+    LoadTrustList();
+
+    rcount.left = c.left; rcount.top = c.top + D(2);
+    rcount.right = c.right - D(240); rcount.bottom = c.top + D(26);
+    {
+        wchar_t cn[64];
+        swprintf_s(cn, 64, L"共 %d 个", gTrustCount);
+        Txt(dc, fSmall, FC(C_MUTED), rcount, cn, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    list.left = c.left;
+    list.right = c.right;
+    list.top = top + D(10);
+    list.bottom = c.bottom - D(4);
+    areaH = list.bottom - list.top;
+
+    total = gTrustCount * (rowH + gap) - gap;
+    if (total < 0) total = 0;
+    maxScroll = total - areaH;
+    if (maxScroll < 0) maxScroll = 0;
+    if (gScroll > maxScroll) gScroll = maxScroll;
+    if (gScroll < 0) gScroll = 0;
+
+    if (gTrustCount == 0) {
+        Txt(dc, fBody, FC(C_MUTED), list,
+            L"暂无可信进程（服务未运行，或可信表尚未下发）",
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        return;
+    }
+
+    { HRGN vr = CreateRectRgn(list.left, list.top, list.right, list.bottom); SelectClipRgn(dc, vr); gTrustClipRgn = vr; }
+    {
+        /* 像素直写的抗锯齿圆角不受 GDI 裁剪区约束，这里同步一份软件裁剪 */
+        gClipX0 = list.left; gClipY0 = list.top;
+        gClipX1 = list.right; gClipY1 = list.bottom;
+    }
+    {
+        HBRUSH bb = CreateSolidBrush(C_BG);
+        FillRect(dc, &list, bb);
+        DeleteObject(bb);
+    }
+
+    y = list.top - gScroll;
+    for (i = 0; i < gTrustCount; i++) {
+        RECT cd = { list.left, y, list.right - (maxScroll > 0 ? D(10) : 0), y + rowH };
+        RECT rn, rs, rp;
+        COLORREF rc2;
+        int pw;
+
+        y += rowH + gap;
+        if (cd.bottom <= list.top) continue;
+        if (cd.top >= list.bottom) break;
+
+        Card(dc, cd, D(12), FC(C_CARD), FC(C_BORDER), TRUE);
+
+        rc2 = TrustReasonColor(gTrust[i].Reason);
+        pw = PillW(dc, TrustReasonName(gTrust[i].Reason));
+
+        rn.left = cd.left + D(22); rn.top = cd.top + D(8);
+        rn.right = cd.right - pw - D(40); rn.bottom = rn.top + D(26);
+        Txt(dc, fBodyB, FC(C_TEXT), rn,
+            gTrust[i].Name[0] ? gTrust[i].Name : L"(未知进程)",
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        DrawPill(dc, cd.right - pw - D(22), cd.top + D(10), D(22),
+                 TrustReasonName(gTrust[i].Reason), rc2, Mix(C_CARD, rc2, 0.14));
+
+        rs.left = cd.left + D(22); rs.top = cd.top + D(32);
+        rs.right = cd.right - D(22); rs.bottom = rs.top + D(20);
+        {
+            wchar_t sg[160];
+            swprintf_s(sg, 160, L"发布者 %s",
+                       (gTrust[i].Signer[0] && wcscmp(gTrust[i].Signer, L"-") != 0)
+                           ? gTrust[i].Signer : L"未知");
+            Txt(dc, fSmall, FC(C_SUB), rs, sg,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+
+        rp.left = cd.left + D(22); rp.top = cd.top + D(50);
+        rp.right = cd.right - D(22); rp.bottom = rp.top + D(20);
+        Txt(dc, fSmall, FC(C_MUTED), rp,
+            gTrust[i].Path[0] ? gTrust[i].Path : L"(无路径)",
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS);
+
+    }
+
+    SelectClipRgn(dc, NULL);
+    if (gTrustClipRgn) { DeleteObject(gTrustClipRgn); gTrustClipRgn = NULL; }
+    gClipX0 = 0; gClipY0 = 0; gClipX1 = 1 << 30; gClipY1 = 1 << 30;
+
+    /* 滚动条：仅当内容溢出时出现（Auto），细条叠在右侧，不做整条轨道 */
+    if (maxScroll > 0) {
+        int thumbH = areaH * areaH / (total > 0 ? total : 1);
+        int thumbY;
+        RECT tr;
+
+        if (thumbH < D(34)) thumbH = D(34);
+        if (thumbH > areaH) thumbH = areaH;
+        thumbY = list.top + (areaH - thumbH) * gScroll / maxScroll;
+
+        tr.left = list.right - D(5); tr.top = thumbY;
+        tr.right = list.right - D(1); tr.bottom = thumbY + thumbH;
+        FillRound(dc, tr, D(2), FC(Mix(C_BG, C_SUB, 0.38)));
+    }
+}
+/*============================================================================
+  防护日志页：整幅日志卡（导航二级「防护日志」直达）
+============================================================================*/
+static void RenderTools(HDC dc, RECT c)
+{
+    int top = c.top + D(58) + gShiftY;
+    int h = c.bottom - D(4) - top;
+    int pend = 0, i;
+    RECT cd, rt, rbtn, rcount, listArea;
+    int bw = D(60), bh = D(28);
+
+    if (h < D(240)) h = D(240);
+    cd.left = c.left; cd.top = top; cd.right = c.right; cd.bottom = top + h;
+
+    for (i = 0; i < gViewCount; i++) if (gView[i].kind == 1) pend++;
+
+    Card(dc, cd, D(14), FC(C_CARD), FC(C_BORDER), TRUE);
+
+    rt.left = cd.left + D(24); rt.top = cd.top + D(14);
+    rt.right = cd.right - D(300); rt.bottom = cd.top + D(44);
+    Txt(dc, fSmall, FC(C_SUB), rt, L"密封拦截、审批放行与拒绝的全部记录",
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    rbtn.top = cd.top + D(16); rbtn.bottom = rbtn.top + bh;
+    rbtn.right = cd.right - D(24); rbtn.left = rbtn.right - bw;
+    DrawButton(dc, rbtn, L"日志", FALSE,
+               gHover >= 0 && gHits[gHover].act == ACT_LOGFILE, ACT_LOGFILE, 0);
+    rbtn.left -= (D(8) + bw); rbtn.right = rbtn.left + bw;
+    DrawButton(dc, rbtn, L"刷新", FALSE,
+               gHover >= 0 && gHits[gHover].act == ACT_REFRESH, ACT_REFRESH, 0);
+
+    rcount.left = rbtn.left - D(160); rcount.top = cd.top + D(16);
+    rcount.right = rbtn.left - D(10); rcount.bottom = cd.top + D(44);
+    {
+        wchar_t cn[48];
+        swprintf_s(cn, 48, L"共 %d 条", gViewCount);
+        Txt(dc, fSmall, FC(C_MUTED), rcount, cn, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    ThickSeg(dc, cd.left + D(24), cd.top + D(54), cd.right - D(24), cd.top + D(54), D(1),
+             FC(C_SEP));
+
+    listArea.left = cd.left + D(20);
+    listArea.top = cd.top + D(62);
+    listArea.right = cd.right - D(20);
+    listArea.bottom = cd.bottom - (pend > 1 ? D(50) : D(18));
+
+    if (gViewCount == 0) {
+        Txt(dc, fBody, FC(C_MUTED), listArea, L"暂无事件",
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        RenderLogList(dc, listArea, TRUE);
+    }
+
+    if (pend > 1) {
+        RECT rq = { cd.left + D(20), cd.bottom - D(42), cd.left + D(20) + D(74), cd.bottom - D(14) };
+        DrawButton(dc, rq, L"全部批准", TRUE, FALSE, ACT_APPROVE_ALL, 0);
+        rq.left = rq.right + D(8); rq.right = rq.left + D(74);
+        DrawButton(dc, rq, L"全部拒绝", FALSE, FALSE, ACT_DENY_ALL, 0);
+    }
+}
+
+/*============================================================================
+  封章校验页
+============================================================================*/
+static void RenderSealPage(HDC dc, RECT c)
+{
+    int gap = D(14);
+    int top;
+    DWORD items = 0, bad = 0, verified = 0;
+    DWORD tFiles = 0, tCkAt = 0, tCkState = 0;
+    ULONG st;
+    wchar_t root[128] = L"", tRoot[80] = L"", ago[48];
+    int i;
+
+    st = ReadSealStatus(&items, &bad);
+    ReadSealExtra(NULL, &verified, NULL, root, 128, NULL, 0);
+    ReadTreeBrief(&tFiles, tRoot, 80, &tCkAt, &tCkState);
+
+    top = c.top + D(58) + gShiftY;
+
+    /*---------------- 四块信息 ----------------*/
+    {
+        int cw = (c.right - c.left - gap * 3) / 4;
+        struct { const wchar_t* t; const wchar_t* v; COLORREF c; } tile[4];
+        wchar_t v1[64], v2[64], v3[64], v4[96];
+        wchar_t stamp2[32] = L"";
+
+        if (st == 1)      wcsncpy_s(v1, 64, L"完好", _TRUNCATE);
+        else if (st == 2) wcsncpy_s(v1, 64, L"异常", _TRUNCATE);
+        else              wcsncpy_s(v1, 64, L"未建立", _TRUNCATE);
+
+        if (tFiles) swprintf_s(v2, 64, L"%lu", tFiles);
+        else        swprintf_s(v2, 64, L"%lu", items);
+
+        if (tCkAt) { FmtStamp(stamp2, 32, tCkAt); wcsncpy_s(v3, 64, stamp2, _TRUNCATE); }
+        else if (verified) { FmtStamp(stamp2, 32, verified); wcsncpy_s(v3, 64, stamp2, _TRUNCATE); }
+        else wcsncpy_s(v3, 64, L"尚未校验", _TRUNCATE);
+
+        if (bad) swprintf_s(v4, 96, L"%lu 项", bad);
+        else     wcsncpy_s(v4, 96, L"0 项", _TRUNCATE);
+
+        tile[0].t = L"封章状态";  tile[0].v = v1; tile[0].c = (st == 1) ? C_GREEN : (st == 2 ? C_RED : C_MUTED);
+        tile[1].t = L"受保护文件"; tile[1].v = v2; tile[1].c = C_ACCENT;
+        tile[2].t = L"最近检查";  tile[2].v = v3; tile[2].c = C_TEXT;
+        tile[3].t = L"异常项";    tile[3].v = v4; tile[3].c = bad ? C_RED : C_GREEN;
+
+        for (i = 0; i < 4; i++) {
+            RECT cd = { c.left + i * (cw + gap), top, c.left + i * (cw + gap) + cw, top + D(96) };
+            RECT rl = { cd.left + D(20), cd.top + D(14), cd.right - D(14), cd.top + D(38) };
+            RECT rv = { cd.left + D(20), cd.top + D(40), cd.right - D(14), cd.top + D(86) };
+
+            Card(dc, cd, D(12), FC(C_CARD), FC(C_BORDER), TRUE);
+            Txt(dc, fSmall, FC(C_SUB), rl, tile[i].t, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            Txt(dc, fHero, FC(tile[i].c), rv, tile[i].v, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+    }
+
+    /*---------------- 哈希值：只放值 ----------------*/
+    {
+        int y = top + D(96) + gap;
+        RECT cd = { c.left, y, c.right, y + D(64) };
+        RECT rv = { cd.left + D(22), cd.top + D(10), cd.right - D(22), cd.bottom - D(10) };
+        const wchar_t* hv = tRoot[0] ? tRoot : (root[0] ? root : L"尚未建立");
+
+        Card(dc, cd, D(12), FC(C_CARD), FC(C_BORDER), TRUE);
+        Txt(dc, fMono, FC(tRoot[0] || root[0] ? C_TEXT : C_MUTED), rv, hv,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    /*---------------- 校验系统 ----------------*/
+    {
+        int y = top + D(96) + gap + D(64) + gap;
+        int hh = c.bottom - D(4) - y;
+        int cardH = D(196);
+        if (hh < cardH) cardH = hh;
+        if (cardH < D(196)) cardH = D(196);
+        RECT rt, rseg, rdesc, rbtn, rres;
+        RECT cd = { c.left, y, c.right, y + cardH };
+        int segW = D(150);
+        wchar_t res[200];
+        BOOL running = (gVerProc != NULL);
+
+        Card(dc, cd, D(12), FC(C_CARD), FC(C_BORDER), TRUE);
+        rt.left = cd.left + D(22); rt.top = cd.top + D(14);
+        rt.right = cd.right - D(22); rt.bottom = cd.top + D(42);
+        Txt(dc, fBodyB, FC(C_TEXT), rt, L"校验系统", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        {
+            RECT big = { cd.left + D(22), cd.top + D(52),
+                         cd.left + D(22) + segW * 2 + D(8), cd.top + D(52) + D(36) };
+            FillRound(dc, big, D(8), FC(C_TRACK));
+        }
+        rseg.left = cd.left + D(22); rseg.top = cd.top + D(52);
+        rseg.right = rseg.left + segW; rseg.bottom = rseg.top + D(36);
+        {
+            RECT r1 = rseg, r2 = rseg;
+            r2.left = r1.right + D(8);
+            r2.right = r2.left + segW;
+
+            if (gSealTab == 0) Card(dc, r1, D(8), FC(C_CARD), FC(C_ACCENT), FALSE);
+            else               Card(dc, r2, D(8), FC(C_CARD), FC(C_ACCENT), FALSE);
+
+            Txt(dc, gSealTab == 0 ? fBodyB : fBody, gSealTab == 0 ? FC(C_ACCENT) : FC(C_SUB),
+                r1, L"快速校验", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            Txt(dc, gSealTab == 1 ? fBodyB : fBody, gSealTab == 1 ? FC(C_ACCENT) : FC(C_SUB),
+                r2, L"完全校验", DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            AddHit(r1, ACT_VERIFY, -1);
+            AddHit(r2, ACT_VERIFY, -1);
+        }
+
+        rdesc.left = cd.left + D(22); rdesc.top = cd.top + D(102);
+        rdesc.right = cd.right - D(290); rdesc.bottom = cd.top + D(150);
+        Txt(dc, fBody, FC(C_SUB), rdesc,
+            gSealTab ? L"对所有系统文件进行检查，耗时可能较多"
+                     : L"对系统关键位置进行检查，适合极速校验",
+            DT_LEFT | DT_TOP | DT_WORDBREAK);
+
+        rbtn.left = cd.right - D(222); rbtn.top = cd.top + D(100);
+        rbtn.right = cd.right - D(22); rbtn.bottom = rbtn.top + D(42);
+        if (running) {
+            wchar_t prog[96];
+            double t = (double)(gNow - gVerT0) / 1000.0;
+            swprintf_s(prog, 96, L"校验中 %.0f 秒", t);
+            DrawButton(dc, rbtn, prog, FALSE, FALSE, ACT_NONE, 0);
+        } else {
+            DrawButton(dc, rbtn, gSealTab ? L"开始完全校验" : L"开始快速校验", TRUE,
+                       gHover >= 0 && gHits[gHover].act == ACT_VERIFY && gHits[gHover].param >= 0,
+                       ACT_VERIFY, gSealTab);
+        }
+
+        rres.left = cd.left + D(22); rres.top = cd.top + D(158);
+        rres.right = cd.right - D(22); rres.bottom = cd.bottom - D(14);
+        if (running) {
+            wcsncpy_s(res, 200, L"校验进行中…", _TRUNCATE);
+        } else if (gVerDone == 0) {
+            FmtAgo(ago, 48, tCkAt);
+            swprintf_s(res, 200, L"上次校验成功 · %s", ago);
+        } else if (gVerDone > 0) {
+            swprintf_s(res, 200, L"上次校验失败（代码 %d）", gVerDone);
+        } else {
+            res[0] = 0;
+        }
+        if (res[0])
+            Txt(dc, fSmall, FC(gVerDone > 0 ? C_RED : C_MUTED), rres, res,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+}
+/*============================================================================
+  总渲染
+============================================================================*/
+static void Render(void)
+{
+    HDC dc = gDibDC;
+    RECT full;
+    HBRUSH br;
+    int W, H;
+    RECT content;
+    double e;
+    int navW;
+
+    if (!dc) return;
+    W = gW; H = gH;
+    gHitCount = 0;
+    gNow = GetTickCount64();
+
+    /* 本帧动画量 */
+    e = EaseIn(Prog(gPageT0, 250));
+    gFade = e;
+    gShiftY = (int)((1.0 - e) * D(18) + 0.5);
+    gHoverA = (gHover >= 0) ? EaseStd(Prog(gHoverSince, 167)) : 0.0;
+    gPressA = (gPress >= 0 && gNow - gPressSince < 120) ? 1.0 : 0.0;
+
+    full.left = 0; full.top = 0; full.right = W; full.bottom = H;
+    SelectClipRgn(dc, NULL);            /* 保险：恢复无裁剪，避免上一帧的裁剪区残留 */
+    br = CreateSolidBrush(C_BG);
+    FillRect(dc, &full, br);
+    DeleteObject(br);
+
+    RenderSidebar(dc, W, H);
+
+    navW = NavW();
+    content.left = navW + D(28);
+    content.top = D(20);
+    content.right = W - D(28);
+    content.bottom = H - D(28);
+    if (content.right - content.left < D(560)) content.right = content.left + D(560);
+
+    switch (gPage) {
+    case PG_CENTER:
+        RenderHead(dc, content, L"防护中心", L"三种防护策略，切换立即生效");
+        RenderCenter(dc, content);
+        break;
+    case PG_TOOLS:
+        RenderHead(dc, content, L"防护日志", L"");
+        RenderTools(dc, content);
+        break;
+    case PG_SEAL:
+        RenderHead(dc, content, L"封章校验", L"");
+        RenderSealPage(dc, content);
+        break;
+    case PG_TRUSTED:
+        RenderHead(dc, content, L"可信进程", L"");
+        RenderTrusted(dc, content);
+        break;
+    default:
+        RenderHead(dc, content, L"首页", L"实时防护计数与待审批");
+        RenderHome(dc, content);
+        break;
+    }
+
+    /* 操作反馈：只在提示有效期内浮在右下角，不占固定位置 */
+    if (gHint[0] && gNow < gHintUntil) {
+        int maxW = (content.right - content.left) / 2;
+        int tw = TxtW(dc, fSmall, gHint) + D(46);
+        RECT f, tx;
+
+        if (tw > maxW) tw = maxW;
+        f.right = content.right;
+        f.left = content.right - tw;
+        f.bottom = H - D(16);
+        f.top = f.bottom - D(34);
+        Card(dc, f, D(10), FC(Mix(C_CARD, C_ACCENT, 0.06)),
+             FC(Mix(C_BORDER, C_ACCENT, 0.35)), TRUE);
+
+        tx = f; tx.left += D(14); tx.right -= D(14);
+        Txt(dc, fSmall, FC(C_ACCENT), tx, gHint,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+}
+
+/*============================================================================
+  动作
+============================================================================*/
+static void NavTo(int page)
+{
+    if (page == gPage) return;
+    gPage = page;
+    if (page == PG_HOME)        gNavSel = 0;
+    else if (page == PG_CENTER) gNavSel = 1;
+    else {
+        gNavSel = 2;
+        if (!gToolsOpen) { gToolsOpen = 1; gToolsT0 = GetTickCount64(); }
+    }
+    gPageT0 = GetTickCount64();
+    gScroll = 0;
+    if (page == PG_SEAL) gSealTab = 0;
+    InvalidateRect(gHwnd, NULL, FALSE);
+}
+
 static void RunAction(int id)
 {
     if (id < 0) return;
     switch (gHits[id].act) {
-    case ACT_MODE:        ToggleMode(); break;
-    case ACT_RELOCK:      ToggleMode(); break;
-    case ACT_SETMODE:     SetModeByUser((ULONG)gHits[id].param); break;
-    case ACT_SEAL: {
-        DWORD items = 0, bad = 0, level = 0, verified = 0, lastFull = 0;
-        ULONG st = ReadSealStatus(&items, &bad);
-        wchar_t msg[1800], seal[128] = L"(未建立)", firstBad[260] = L"", vAt[32], fAt[32], ago[32];
-        wchar_t scopeText[160] = L"";
-        wchar_t auditText[520] = L"";
-        wchar_t treeText[220] = L"";
-        ReadSealExtra(&level, &verified, &lastFull, seal, 128, firstBad, 260);
-        FmtStamp(vAt, 32, verified);
-        FmtStamp(fAt, 32, lastFull);
-        FmtAgo(ago, 32, verified);
-        ScopeInfo(scopeText, 160);
-        AuditInfo(auditText, 520);
-        TreeInfo(treeText, 220);
-        _snwprintf_s(msg, 1800, _TRUNCATE,
-            L"系统密封（对标 macOS 的签名系统卷）\n\n"
-            L"状态：%s\n"
-            L"核心文件：%lu 项\n"
-            L"保护范围：%s\n"
-            L"异常项：%lu%s%s\n"
-            L"最近检查：%s（%s）· %s档\n"
-            L"最近全量：%s\n"
-            L"上次维护审计：%s\n"
-            L"根封章：%s\n"
-            L"整树封章：%s\n\n"
-            L"档位说明：根级只在内存重算清单根值（约 1 毫秒，开机用）；\n"
-            L"抽样每 6 小时比 4 个文件的实际哈希；全量每 30 天挨个算一遍。\n"
-            L"三者用的是同一棵默克尔树，根值可以外部复算比对。\n\n"
-            L"只读驱动管的是“从现在起别写”，封章管的是“关机那段时间有没有被改”。\n\n"
-            L"手动复核：SbgCli.exe seal verify root|sample|full\n"
-            L"重建基准：SbgCli.exe seal build\n"
-            L"回到上一版：SbgCli.exe seal rollback",
-            st == 2 ? L"异常（与存档根值不符）" : (st == 1 ? L"完好" : L"未建立"),
-            items, scopeText, bad,
-            firstBad[0] ? L"\n首个异常：" : L"", firstBad,
-            vAt, ago, TierName(level), fAt, auditText, seal, treeText);
-        MessageBoxW(gHwnd, msg, L"系统密封", MB_OK | MB_ICONINFORMATION);
+    case ACT_NAV: {
+        int p = (int)gHits[id].param;
+        if (p == 0 || p == 1)      NavTo(p);
+        else if (p == 2)           NavTo(PG_TOOLS);
+        else if (p == 3)           NavTo(PG_SEAL);
+        else if (p == 4)           NavTo(PG_TRUSTED);
         break;
     }
-    case ACT_LOG: {
+    case ACT_TOOLS_TOGGLE:
+        gToolsOpen = !gToolsOpen;
+        gToolsT0 = GetTickCount64();
+        InvalidateRect(gHwnd, NULL, FALSE);
+        break;
+    case ACT_SEALPAGE:  NavTo(PG_SEAL); break;
+    case ACT_BACK:      NavTo(PG_TOOLS); break;
+    case ACT_MAINT_IN:  MaintEnter(); break;
+    case ACT_MAINT_OUT: MaintExit(); break;
+    case ACT_SETMODE:   SetModeByUser((ULONG)gHits[id].param); break;
+    case ACT_UNLOCK:
+        if (gMaintOn) { SetHint(L"维护模式下服务已停，先退出维护再解锁"); break; }
+        SetModeByUser(SBG_MODE_MAINTENANCE);
+        break;
+    case ACT_LOCKNOW:   SetModeByUser(SBG_MODE_SEALED); break;
+    case ACT_VERIFY:
+        if (gHits[id].param < 0) {                 /* 切页签 */
+            gSealTab = (gSealTab == 0) ? 1 : 0;
+            InvalidateRect(gHwnd, NULL, FALSE);
+        } else {
+            StartVerify(gHits[id].param);
+        }
+        break;
+    case ACT_LOGFILE: {
+        /* v2.91：服务日志真实落在 C:\SbgData\logs\（SbgService.c 的 PickLogDir）,
+           安装目录那份 0 字节 SbgService.log 是 v2.82b 之前的残留。原来这里固定拼
+           gDir\SbgService.log，点「日志」打开的是空文件——这就是"日志不会写"的真相。 */
         wchar_t p[MAX_PATH];
-        _snwprintf_s(p, MAX_PATH, _TRUNCATE, L"%s\\SbgService.log", gDir);
+
+        _snwprintf_s(p, MAX_PATH, _TRUNCATE, L"C:\\SbgData\\logs\\SbgService.log");
+        if (GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES)
+            _snwprintf_s(p, MAX_PATH, _TRUNCATE, L"%s\\SbgService.log", gDir);
         ShellExecuteW(NULL, L"open", L"notepad.exe", p, NULL, SW_SHOWNORMAL);
         break;
     }
-    case ACT_DIR:
-        ShellExecuteW(NULL, L"open", gDir, NULL, NULL, SW_SHOWNORMAL);
-        break;
+    case ACT_DIR:    ShellExecuteW(NULL, L"open", gDir, NULL, NULL, SW_SHOWNORMAL); break;
     case ACT_REFRESH:
         CollectItems();
+        MaintLoad();
         SetHint(L"已刷新");
         break;
     case ACT_APPROVE:     DecideSlot(gHits[id].param, SBG_SLOT_APPROVED); break;
@@ -1119,554 +2775,6 @@ static void RunAction(int id)
     case ACT_APPROVE_ALL: DecideAll(SBG_SLOT_APPROVED); break;
     case ACT_DENY_ALL:    DecideAll(SBG_SLOT_DENIED); break;
     default: break;
-    }
-}
-
-/*============================================================================
-  绘制
-============================================================================*/
-static void DrawButton(HDC dc, RECT rc, const wchar_t* text, BOOL primary,
-                       BOOL hot, int act, int param)
-{
-    int rad = D(7);
-    COLORREF fill, fg, border;
-
-    if (primary) {
-        fill = hot ? C_ACCENT_D : C_ACCENT;
-        border = fill;
-        fg = RGB(255, 255, 255);
-    } else {
-        fill = hot ? RGB(246, 248, 251) : C_CARD;
-        border = C_BORDER;
-        fg = C_TEXT;
-    }
-    Card(dc, rc, rad, fill, border, FALSE);
-    Txt(dc, primary ? fBodyB : fBody, fg, rc, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    AddHit(rc, act, param);
-}
-
-static void DrawPill(HDC dc, int x, int y, int h, const wchar_t* text,
-                     COLORREF fg, COLORREF bg)
-{
-    RECT r;
-    int w = TxtW(dc, fPill, text) + D(16);
-
-    r.left = x; r.top = y; r.right = x + w; r.bottom = y + h;
-    FillRound(dc, r, h / 2, bg);
-    Txt(dc, fPill, fg, r, text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-}
-
-static void Render(void)
-{
-    HDC dc = gDibDC;
-    RECT full;
-    int pad, x0, x1, y, W, H;
-    HBRUSH bgBrush;
-    ULONG mode;
-    BOOL up;
-    const wchar_t* titleText;
-    const wchar_t* descText;
-    COLORREF dotColor;
-    int i;
-
-    if (!dc) return;
-    W = gW; H = gH;
-    gHitCount = 0;
-
-    full.left = 0; full.top = 0; full.right = W; full.bottom = H;
-    bgBrush = CreateSolidBrush(C_BG);
-    FillRect(dc, &full, bgBrush);
-    DeleteObject(bgBrush);
-
-    pad = D(24);
-    x0 = pad;
-    x1 = W - pad;
-    if (x1 - x0 < D(400)) x1 = x0 + D(400);
-
-    up = gServiceUp;
-    mode = gBus ? gBus->Stats.Mode : SBG_MODE_SEALED;
-
-    /*------------------------- 顶栏 -------------------------*/
-    y = D(16);
-    {
-        RECT t = { x0, y, x1 - D(220), y + D(34) };
-        RECT s = { x1 - D(220), y + D(8), x1, y + D(30) };
-        wchar_t right[128];
-
-        Txt(dc, fH1, C_TEXT, t, L"系统基线保护器", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        if (up) {
-            wcsncpy_s(right, 128, L"用户态服务运行中", _TRUNCATE);
-        } else {
-            wcsncpy_s(right, 128, L"用户态服务未连接", _TRUNCATE);
-        }
-        Txt(dc, fSmall, up ? C_MUTED : C_RED, s, right, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        y += D(38);
-    }
-
-    /*------------------------- 状态大卡 -------------------------*/
-    {
-        RECT hero = { x0, y, x1, y + D(116) };
-        RECT rt, rd, rp;
-        RECT btn;
-        int textRight = x1 - D(214);
-
-        Card(dc, hero, D(12), C_CARD, C_BORDER, TRUE);
-
-        if (!up) {
-            dotColor = C_RED;
-            titleText = L"服务未连接";
-            descText = L"用户态服务没在跑：驱动仍按上一次下发的策略执行，但界面拿不到实时数据";
-        } else if (mode == SBG_MODE_MAINTENANCE) {
-            ULONGLONG exp = ReadOpenExpiry();
-            time_t now = time(NULL);
-            static wchar_t maint[256];
-            if (exp > (ULONGLONG)now) {
-                ULONGLONG left = exp - (ULONGLONG)now;
-                swprintf_s(maint, 256, L"临时解锁中：还剩 %llu 分 %02llu 秒，到期自动回到只读",
-                           left / 60, left % 60);
-            } else {
-                wcsncpy_s(maint, 256, L"临时解锁中：未设到期时间，请手动恢复只读", _TRUNCATE);
-            }
-            dotColor = C_AMBER;
-            titleText = L"已临时解锁";
-            descText = maint;
-        } else if (mode == SBG_MODE_AUDIT) {
-            dotColor = C_AMBER;
-            titleText = L"审计模式";
-            descText = L"只记录不拦截：任何写入都会放行，仅在本页留档";
-        } else if (mode == SBG_MODE_NORMAL) {
-            dotColor = C_ACCENT;
-            titleText = L"审批模式";
-            descText = L"命中保护目录会挂起并等人批准，超时自动拒绝";
-        } else {
-            dotColor = C_GREEN;
-            titleText = L"只读保护中";
-            descText = L"第三方程序写入系统受保护目录会被直接拒绝（错误 19：介质受写保护）";
-        }
-
-        Dot(dc, x0 + D(28), hero.top + D(34), D(5), dotColor);
-
-        rt.left = x0 + D(44); rt.top = hero.top + D(16);
-        rt.right = textRight; rt.bottom = hero.top + D(48);
-        Txt(dc, fHero, C_TEXT, rt, titleText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        rd.left = x0 + D(44); rd.top = hero.top + D(50);
-        rd.right = textRight; rd.bottom = hero.top + D(74);
-        Txt(dc, fBody, C_SUB, rd, descText, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        rp.left = x0 + D(44); rp.top = hero.top + D(76);
-        rp.right = textRight; rp.bottom = hero.top + D(98);
-        {
-            wchar_t line[640], sc[200] = L"";
-            ScopeInfo(sc, 200);
-            /* v2.42：横幅原来直接把 ini 里 12 条 path 的叶子名拼出来（"System32 · SysWOW64"），
-               整树模式下这行会严重低估保护面。优先用口径说明，读不到配置再退回旧拼法。 */
-            if (sc[0]) {
-                swprintf_s(line, 640, L"保护范围：%s", sc);
-            } else if (gPathLine[0]) {
-                swprintf_s(line, 640, L"保护范围：%s", gPathLine);
-            } else {
-                wcsncpy_s(line, 640, L"保护范围：读取配置失败（点“打开配置目录”检查 sbgconfig.ini）", _TRUNCATE);
-            }
-            Txt(dc, fSmall, C_MUTED, rp, line, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        }
-
-        btn.left = x1 - D(196); btn.top = hero.top + D(38);
-        btn.right = x1 - D(24); btn.bottom = hero.top + D(78);
-        if (mode == SBG_MODE_MAINTENANCE) {
-            DrawButton(dc, btn, L"立即恢复只读", TRUE, gHover >= 0 && gHits[gHover].act == ACT_MODE, ACT_RELOCK, 0);
-        } else {
-            DrawButton(dc, btn, L"临时解锁 30 分钟", TRUE, gHover >= 0 && gHits[gHover].act == ACT_MODE, ACT_MODE, 0);
-        }
-        y = hero.bottom + D(16);
-    }
-
-    /*------------------------- 指标卡 -------------------------*/
-    {
-        const wchar_t* labels[5] = { L"已拒绝写入", L"待审批", L"已批准", L"超时", L"可信进程" };
-        wchar_t vals[5][24];
-        COLORREF vc[5];
-        ULONG v[5];
-        int gap = D(12);
-        int cw, k;
-
-        v[0] = gBus ? gBus->Stats.TotalDenied : 0;
-        v[1] = gBus ? gBus->Stats.PendingCount : 0;
-        v[2] = gBus ? gBus->Stats.TotalAllowed : 0;
-        v[3] = gBus ? gBus->Stats.TotalTimedOut : 0;
-        v[4] = gBus ? gBus->Stats.TrustedPids : 0;
-        vc[0] = C_RED; vc[1] = C_AMBER; vc[2] = C_GREEN; vc[3] = C_SUB; vc[4] = C_ACCENT;
-
-        cw = (x1 - x0 - gap * 4) / 5;
-        for (k = 0; k < 5; k++) {
-            RECT c;
-            RECT rl, rv;
-
-            c.left = x0 + k * (cw + gap);
-            c.top = y;
-            c.right = c.left + cw;
-            c.bottom = y + D(84);
-            Card(dc, c, D(10), C_CARD, C_BORDER, TRUE);
-
-            swprintf_s(vals[k], 24, L"%lu", v[k]);
-
-            rl.left = c.left + D(16); rl.top = c.top + D(12);
-            rl.right = c.right - D(10); rl.bottom = c.top + D(32);
-            Txt(dc, fLabel, C_SUB, rl, labels[k], DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-            rv.left = c.left + D(16); rv.top = c.top + D(38);
-            rv.right = c.right - D(10); rv.bottom = c.top + D(74);
-            Txt(dc, fVal, vc[k], rv, vals[k], DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        }
-        y += D(84) + D(20);
-    }
-
-    /*------------------------- 模式切换卡 + Windows 联络卡 -------------------*/
-    {
-        struct { ULONG m; const wchar_t* t; const wchar_t* d; } mo[3] = {
-            { SBG_MODE_SEALED, L"密封只读", L"第三方写入直接拒绝" },
-            { SBG_MODE_NORMAL, L"审批模式", L"挂起等人批准" },
-            { SBG_MODE_AUDIT,  L"审计模式", L"只记录不拦截" },
-        };
-        int gap = D(12);
-        int cw = (x1 - x0 - gap * 3) / 4;
-        int cardH = D(88);
-        int k;
-
-        for (k = 0; k < 3; k++) {
-            RECT c, t1, t2;
-            BOOL cur = (mode == mo[k].m);
-
-            c.left = x0 + k * (cw + gap);
-            c.top = y;
-            c.right = c.left + cw;
-            c.bottom = y + cardH;
-            Card(dc, c, D(10), cur ? C_ACCENT_BG : C_CARD,
-                 cur ? C_ACCENT : C_BORDER, TRUE);
-
-            t1.left = c.left + D(14); t1.top = c.top + D(12);
-            t1.right = c.right - D(14); t1.bottom = c.top + D(36);
-            Txt(dc, fBodyB, cur ? C_ACCENT : C_TEXT, t1, mo[k].t,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-            t2.left = c.left + D(14); t2.top = c.top + D(38);
-            t2.right = c.right - D(14); t2.bottom = c.top + D(60);
-            Txt(dc, fSmall, C_SUB, t2, mo[k].d, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-            {
-                RECT rb = { c.left + D(14), c.top + D(62), c.right - D(14), c.top + D(80) };
-                if (cur) {
-                    wchar_t tag[32];
-                    wcsncpy_s(tag, 32, L"当前模式", _TRUNCATE);
-                    DrawPill(dc, rb.left, rb.top, D(18), tag, RGB(255, 255, 255), C_ACCENT);
-                } else {
-                    Txt(dc, fSmall, C_MUTED, rb, L"点击切换", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                }
-            }
-            AddHit(c, ACT_SETMODE, (int)mo[k].m);
-        }
-
-        {
-            RECT c, t1, t2, rb;
-            DWORD sealItems = 0, sealBad = 0, level = 0, verified = 0, lastFull = 0;
-            DWORD tFiles = 0, tCkAt = 0, tCkState = 0;
-            wchar_t tRoot[80] = L"";
-            wchar_t root[128] = L"", firstBad[260] = L"", stamp[32] = L"";
-            ULONG sealState = ReadSealStatus(&sealItems, &sealBad);
-            wchar_t sealText[288], pillText[96];
-
-            ReadSealExtra(&level, &verified, &lastFull, root, 128, firstBad, 260);
-            FmtStamp(stamp, 32, verified);
-            ReadTreeBrief(&tFiles, tRoot, 80, &tCkAt, &tCkState);
-
-            /* v2.42：有整树封章就以它为主口径（那才是对标 macOS SSV 的主力证据），
-               旧的 18 项基线封章退到详情弹窗里看。 */
-            if (tRoot[0]) {
-                wchar_t ago[48] = L"";
-                if (tCkAt) {
-                    FmtAgo(ago, 48, tCkAt);
-                    _snwprintf_s(sealText, 288, _TRUNCATE, L"整树 %lu 文件 · 根 %.8s · 校验%s（%s）",
-                                 tFiles, tRoot, tCkState ? L"一致" : L"不一致", ago);
-                } else {
-                    _snwprintf_s(sealText, 288, _TRUNCATE, L"整树 %lu 文件 · 根 %.8s · 尚未复核",
-                                 tFiles, tRoot);
-                }
-                sealState = (tCkAt && !tCkState) ? 2 : 1;
-            } else if (sealState == 2) {
-                const wchar_t* leaf = LeafOf(firstBad[0] ? firstBad : NULL);
-                _snwprintf_s(sealText, 288, _TRUNCATE, L"%lu 项与基线不符 · 首个 %s",
-                             sealBad, leaf);
-            } else if (sealState == 1) {
-                if (root[0])
-                    _snwprintf_s(sealText, 288, _TRUNCATE, L"%lu 项一致 · 根 %.8s",
-                                 sealItems, root);
-                else
-                    _snwprintf_s(sealText, 288, _TRUNCATE, L"%lu 项一致", sealItems);
-            } else {
-                wcsncpy_s(sealText, 288, L"等服务首轮校验后填入", _TRUNCATE);
-            }
-
-            /* 药丸：档位 + 时间 —— 静态文本，不需要为了"分钟前"重绘 */
-            if (tRoot[0]) {
-                DWORD tAt = 0;
-                wchar_t tStamp[32] = L"";
-                {
-                    HKEY kk; DWORD ty = 0, sz = sizeof(tAt);
-                    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\SbgBaselineGuard\\Seal", 0,
-                                      KEY_QUERY_VALUE | KEY_WOW64_64KEY, &kk) == ERROR_SUCCESS) {
-                        RegQueryValueExW(kk, L"TreeAt", NULL, &ty, (LPBYTE)&tAt, &sz);
-                        RegCloseKey(kk);
-                    }
-                }
-                FmtStamp(tStamp, 32, tAt);
-                if (sealState == 2) wcsncpy_s(pillText, 96, L"整树封章异常", _TRUNCATE);
-                else _snwprintf_s(pillText, 96, _TRUNCATE, L"整树封章 · %s", tStamp);
-            } else if (sealState == 2)
-                wcsncpy_s(pillText, 96, L"密封异常", _TRUNCATE);
-            else if (sealState == 1)
-                _snwprintf_s(pillText, 96, _TRUNCATE, L"%s校验 · %s", TierName(level), stamp);
-            else
-                wcsncpy_s(pillText, 96, L"未建立", _TRUNCATE);
-
-            c.left = x0 + 3 * (cw + gap);
-            c.top = y;
-            c.right = x1;
-            c.bottom = y + cardH;
-            Card(dc, c, D(10), C_CARD, sealState == 2 ? C_RED : C_BORDER, TRUE);
-
-            rb.left = c.left + D(14); rb.top = c.top + D(12);
-            rb.right = c.right - D(14); rb.bottom = c.top + D(36);
-            Txt(dc, fBodyB, C_TEXT, rb, L"系统密封", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-            t1.left = c.left + D(14); t1.top = c.top + D(38);
-            t1.right = c.right - D(14); t1.bottom = c.top + D(62);
-            Txt(dc, fSmall, sealState == 2 ? C_RED : C_SUB, t1, sealText,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-            t2.left = c.left + D(14); t2.top = c.top + D(62);
-            t2.right = c.right - D(14); t2.bottom = c.top + D(80);
-            DrawPill(dc, t2.left, t2.top, D(18), pillText,
-                     sealState == 2 ? C_RED : (sealState == 1 ? C_GREEN : C_MUTED),
-                     sealState == 2 ? C_RED_BG : (sealState == 1 ? C_GREEN_BG : C_TRACK));
-            AddHit(c, ACT_SEAL, 0);
-        }
-
-        y += cardH + D(16);
-    }
-
-    /*------------------------- 事件区标题 -------------------------*/
-    {
-        RECT st = { x0, y, x1, y + D(30) };
-        RECT rr;
-        wchar_t sub[128];
-        int bw = D(84), bh = D(28), bx;
-
-        swprintf_s(sub, 128, L"最近事件 · %d 条", gViewCount);
-        Txt(dc, fBodyB, C_TEXT, st, sub, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        bx = x1 - bw;
-        rr.left = bx; rr.top = y + D(1); rr.right = bx + bw; rr.bottom = y + D(1) + bh;
-        DrawButton(dc, rr, L"打开目录", FALSE, gHover >= 0 && gHits[gHover].act == ACT_DIR, ACT_DIR, 0);
-
-        bx -= bw + D(8);
-        rr.left = bx; rr.top = y + D(1); rr.right = bx + bw; rr.bottom = y + D(1) + bh;
-        DrawButton(dc, rr, L"日志", FALSE, gHover >= 0 && gHits[gHover].act == ACT_LOG, ACT_LOG, 0);
-
-        bx -= D(64) + D(8);
-        rr.left = bx; rr.top = y + D(1); rr.right = bx + D(64); rr.bottom = y + D(1) + bh;
-        DrawButton(dc, rr, L"刷新", FALSE, gHover >= 0 && gHits[gHover].act == ACT_REFRESH, ACT_REFRESH, 0);
-
-        y += D(30) + D(12);
-    }
-
-    /*------------------------- 事件卡片网格 -------------------------*/
-    {
-        int top = y;
-        int bottom = H - D(40);
-        int viewH = bottom - top;
-        int gap = D(12);
-        int minW = D(304);
-        int cols, cw, cardH = D(112);
-        int rows, contentH;
-        int i2;
-
-        if (viewH < D(60)) viewH = D(60);
-        cols = (x1 - x0 + gap) / (minW + gap);
-        if (cols < 1) cols = 1;
-        if (cols > 4) cols = 4;
-        cw = (x1 - x0 - gap * (cols - 1)) / cols;
-
-        rows = (gViewCount + cols - 1) / cols;
-        contentH = rows > 0 ? rows * (cardH + gap) - gap : 0;
-        gContentH = contentH;
-
-        if (gScroll > contentH - viewH) gScroll = contentH - viewH;
-        if (gScroll < 0) gScroll = 0;
-
-        if (gViewCount == 0) {
-            RECT e = { x0, top, x1, top + D(96) };
-            RECT t1, t2;
-            Card(dc, e, D(10), C_CARD, C_BORDER, FALSE);
-            t1.left = e.left + D(20); t1.top = e.top + D(18);
-            t1.right = e.right - D(20); t1.bottom = e.top + D(46);
-            Txt(dc, fBodyB, C_TEXT, t1, L"还没有事件", DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            t2.left = e.left + D(20); t2.top = e.top + D(46);
-            t2.right = e.right - D(20); t2.bottom = e.top + D(78);
-            Txt(dc, fSmall, C_SUB, t2,
-                L"用任意第三方程序（记事本也算）往 C:\\Windows\\System32 里保存一个文件，这里会立刻出现一张卡片。",
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            gScroll = 0;
-        } else {
-            HRGN rgn = CreateRectRgn(x0, top, x1, bottom);
-            SelectClipRgn(dc, rgn);
-
-            for (i2 = 0; i2 < gViewCount; i2++) {
-                int r = i2 / cols;
-                int c = i2 % cols;
-                RECT cd;
-                RECT rc1, rc3, rc4;
-                const wchar_t* stext;
-                COLORREF sfg, sbg;
-                VIEWITEM* it = &gView[i2];
-
-                cd.left = x0 + c * (cw + gap);
-                cd.top = top + r * (cardH + gap) - gScroll;
-                cd.right = cd.left + cw;
-                cd.bottom = cd.top + cardH;
-                if (cd.bottom < top - D(4) || cd.top > bottom + D(4)) continue;
-
-                Card(dc, cd, D(10), C_CARD, C_BORDER, FALSE);
-
-                /* 第一行：进程名 + 时间 */
-                rc1.left = cd.left + D(14); rc1.top = cd.top + D(12);
-                rc1.right = cd.right - D(72); rc1.bottom = cd.top + D(34);
-                Txt(dc, fBodyB, C_TEXT, rc1, LeafOf(it->img),
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                {
-                    RECT rt = cd;
-                    wchar_t clk[16];
-                    FmtClock(it->ts, clk, 16);
-                    rt.left = cd.right - D(70); rt.top = cd.top + D(12);
-                    rt.right = cd.right - D(14); rt.bottom = cd.top + D(34);
-                    Txt(dc, fSmall, C_MUTED, rt, clk, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-                }
-
-                /* 第二行：状态胶囊 + 操作 + 次数 */
-                StateLook(it->state, &stext, &sfg, &sbg);
-                DrawPill(dc, cd.left + D(14), cd.top + D(40), D(22), stext, sfg, sbg);
-                {
-                    RECT ro = cd;
-                    wchar_t op[96];
-                    int pw = TxtW(dc, fPill, stext) + D(16);
-                    if (it->count > 1) {
-                        swprintf_s(op, 96, L"%s · %lu 次", OpName(it->op), it->count);
-                    } else {
-                        swprintf_s(op, 96, L"%s", OpName(it->op));
-                    }
-                    ro.left = cd.left + D(14) + pw + D(8);
-                    ro.top = cd.top + D(40);
-                    ro.right = cd.right - D(14);
-                    ro.bottom = cd.top + D(62);
-                    Txt(dc, fSmall, C_SUB, ro, op, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                }
-
-                /* 第三行：路径 */
-                rc3.left = cd.left + D(14); rc3.top = cd.top + D(64);
-                rc3.right = cd.right - D(14); rc3.bottom = cd.top + D(84);
-                Txt(dc, fSmall, C_SUB, rc3, it->path[0] ? it->path : L"(无路径)",
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS);
-
-                /* 第四行：PID / 处置 */
-                rc4.left = cd.left + D(14); rc4.top = cd.top + D(86);
-                rc4.bottom = cd.top + D(106);
-                if (it->kind == 1) {
-                    RECT ra, rd2;
-                    int bw2 = D(58), bh2 = D(24);
-
-                    rd2.left = cd.right - D(14) - bw2;
-                    rd2.top = cd.top + D(84);
-                    rd2.right = rd2.left + bw2;
-                    rd2.bottom = rd2.top + bh2;
-                    DrawButton(dc, rd2, L"拒绝", FALSE, FALSE, ACT_DENY, it->slot);
-
-                    ra.right = rd2.left - D(8);
-                    ra.left = ra.right - bw2;
-                    ra.top = rd2.top;
-                    ra.bottom = rd2.bottom;
-                    DrawButton(dc, ra, L"批准", TRUE, FALSE, ACT_APPROVE, it->slot);
-
-                    rc4.right = ra.left - D(8);
-                    {
-                        wchar_t pidline[64];
-                        swprintf_s(pidline, 64, L"PID %lu", it->pid);
-                        Txt(dc, fSmall, C_MUTED, rc4, pidline, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                    }
-                } else {
-                    wchar_t pidline[96];
-                    rc4.right = cd.right - D(14);
-                    if (it->state == SBG_SLOT_DENIED) {
-                        swprintf_s(pidline, 96, L"PID %lu · 返回 错误 19（介质受写保护）", it->pid);
-                    } else {
-                        swprintf_s(pidline, 96, L"PID %lu", it->pid);
-                    }
-                    Txt(dc, fSmall, C_MUTED, rc4, pidline, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                }
-            }
-
-            SelectClipRgn(dc, NULL);
-            DeleteObject(rgn);
-
-            /* 滚动条 */
-            if (contentH > viewH) {
-                int trackX = x1 + D(6);
-                int thumbH = viewH * viewH / contentH;
-                int thumbY;
-                RECT tr, th;
-
-                if (thumbH < D(30)) thumbH = D(30);
-                thumbY = top + (viewH - thumbH) * gScroll / (contentH - viewH);
-
-                tr.left = trackX; tr.top = top;
-                tr.right = trackX + D(4); tr.bottom = top + viewH;
-                FillRound(dc, tr, D(2), C_TRACK);
-
-                th.left = trackX; th.top = thumbY;
-                th.right = trackX + D(4); th.bottom = thumbY + thumbH;
-                FillRound(dc, th, D(2), RGB(190, 196, 206));
-            }
-        }
-
-        /* 待审批的批量按钮（有才画） */
-        if (gViewCount > 0) {
-            int pending = 0;
-            int bx;
-            RECT r;
-            for (i = 0; i < gViewCount; i++) if (gView[i].kind == 1) pending++;
-            if (pending > 1) {
-                bx = x1 - D(150);
-                r.left = bx; r.top = H - D(36);
-                r.right = bx + D(70); r.bottom = H - D(36) + D(26);
-                DrawButton(dc, r, L"全部拒绝", FALSE, FALSE, ACT_DENY_ALL, 0);
-                r.left = bx - D(78); r.right = bx - D(8);
-                DrawButton(dc, r, L"全部批准", FALSE, FALSE, ACT_APPROVE_ALL, 0);
-            }
-        }
-        (void)gContentH;
-    }
-
-    /*------------------------- 底栏 -------------------------*/
-    {
-        RECT f = { x0, H - D(34), x1, H - D(10) };
-        wchar_t line[320];
-
-        if (gHint[0] && GetTickCount64() < gHintUntil) {
-            Txt(dc, fSmall, C_ACCENT, f, gHint, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        } else {
-            swprintf_s(line, 320, L"SbgFilter · altitude 389980 · 保护路径 %lu 条 · 审批超时 %lu 秒",
-                       gBus ? gBus->Stats.ProtectPathCount : 0,
-                       gBus ? gBus->Stats.TimeoutSeconds : 0);
-            Txt(dc, fSmall, C_MUTED, f, line, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        }
     }
 }
 
@@ -1683,7 +2791,7 @@ static void PaintNow(HDC target, const RECT* rc)
 }
 
 /*============================================================================
-  状态刷新（签名没变就完全不重绘）
+  状态刷新
 ============================================================================*/
 static ULONGLONG Fnv1(ULONGLONG h, ULONGLONG v)
 {
@@ -1695,17 +2803,31 @@ static ULONGLONG Fnv1(ULONGLONG h, ULONGLONG v)
     return h;
 }
 
+static BOOL Animating(void)
+{
+    if (Prog(gPageT0, 250) < 1.0) return TRUE;
+    if (Prog(gToolsT0, 180) < 1.0) return TRUE;
+    if (gHover >= 0 && Prog(gHoverSince, 167) < 1.0) return TRUE;
+    if (gPress >= 0 && GetTickCount64() - gPressSince < 160) return TRUE;
+    if (gNumT0 && Prog(gNumT0, 250) < 1.0) return TRUE;
+    if (gVerProc) return TRUE;
+    if (gBus && gBus->Stats.PendingCount) return TRUE;    /* 呼吸点 */
+    if (gServiceUp && !gMaintOn) return TRUE;             /* 侧栏呼吸点 */
+    if (gMaintOn) return TRUE;                            /* 维护倒计时每秒刷新 */
+    return FALSE;
+}
+
 static void Tick(void)
 {
     ULONGLONG h = 1469598103934665603ULL;
     ULONG mode;
     int i;
+    ULONG v[4];
 
-    if (!gBus) OpenBus();
+    if (!gBus && !gMaintOn) OpenBus();
 
-    /* 服务心跳：ServiceAlive 每秒 +1，5 秒不动就算掉了 */
     if (gBus) {
-        LONG a = gBus->ServiceAlive;   /* 同上：只读视图只能直接读 */
+        LONG a = gBus->ServiceAlive;
         if (a != gAliveSeen) {
             gAliveSeen = a;
             gAliveTick = GetTickCount64();
@@ -1717,16 +2839,36 @@ static void Tick(void)
         gServiceUp = FALSE;
     }
 
+    PollVerify();
+    MaintLoad();
     CollectItems();
     BusWatchdog();
     mode = gBus ? gBus->Stats.Mode : 0xFFFFFFFF;
+
+    /* 数字滚动：值变了才重新起一段 250ms */
+    v[0] = gBus ? gBus->Stats.SealedBlocked : 0;
+    v[1] = gBus ? gBus->Stats.TotalAllowed : 0;
+    v[2] = gBus ? gBus->Stats.TotalDenied + gBus->Stats.TotalTimedOut : 0;
+    v[3] = gBus ? gBus->Stats.TrustedPids : 0;
+    for (i = 0; i < 4; i++) {
+        if ((int)v[i] != gNumTo[i]) {
+            gNumFrom[i] = TweenedNum(i);
+            gNumTo[i] = (int)v[i];
+            gNumT0 = GetTickCount64();
+        }
+    }
 
     h = Fnv1(h, mode);
     h = Fnv1(h, gServiceUp ? 1 : 0);
     h = Fnv1(h, (ULONGLONG)gViewCount);
     h = Fnv1(h, (ULONGLONG)(gScroll + 1000));
-    h = Fnv1(h, (ULONGLONG)(gHover + 2));
-    h = Fnv1(h, (ULONGLONG)(gPress + 2));
+    h = Fnv1(h, (ULONGLONG)(gPage * 31 + gSealTab));
+    h = Fnv1(h, (ULONGLONG)(gToolsOpen ? 1 : 0));
+    h = Fnv1(h, (ULONGLONG)(gTrustCount + 1));
+    h = Fnv1(h, (ULONGLONG)(gMaintOn ? 3 : 0));
+    h = Fnv1(h, (ULONGLONG)gMaintRemain);
+    h = Fnv1(h, (ULONGLONG)(gVerProc ? 5 : 0));
+    h = Fnv1(h, (ULONGLONG)(gVerDone + 9));
     h = Fnv1(h, (ULONGLONG)gW);
     h = Fnv1(h, (ULONGLONG)gH);
     if (gBus) {
@@ -1736,31 +2878,18 @@ static void Tick(void)
         h = Fnv1(h, gBus->Stats.PendingCount);
         h = Fnv1(h, gBus->Stats.SealedBlocked);
         h = Fnv1(h, gBus->Stats.TrustedPids);
-        if (mode == SBG_MODE_MAINTENANCE) {
-            ULONGLONG exp = ReadOpenExpiry();
-            time_t now = time(NULL);
-            h = Fnv1(h, exp > (ULONGLONG)now ? exp - (ULONGLONG)now : 0);
-        }
     }
     {
-        /* 封章卡的内容也要进签名，否则服务改完档位/结果面板不重绘 */
-        DWORD si = 0, sb = 0, lv = 0, va = 0;
+        DWORD si = 0, sb = 0, lv = 0, va = 0, tf = 0, tAt = 0, tSt = 0;
+        wchar_t tr[80] = L"";
         h = Fnv1(h, (ULONGLONG)ReadSealStatus(&si, &sb));
         ReadSealExtra(&lv, &va, NULL, NULL, 0, NULL, 0);
         h = Fnv1(h, (ULONGLONG)sb * 131 + lv);
         h = Fnv1(h, (ULONGLONG)va / 60);
-        /* v2.42：卡片改成以整树封章为主，它的状态/时间也得进签名 */
-        {
-            DWORD tf = 0, tAt = 0, tSt = 0;
-            wchar_t tr[80] = L"";
-            ReadTreeBrief(&tf, tr, 80, &tAt, &tSt);
-            h = Fnv1(h, (ULONGLONG)tSt * 137 + tf);
-            h = Fnv1(h, (ULONGLONG)tAt / 60);
-            {
-                int ci;
-                for (ci = 0; ci < 8 && tr[ci]; ci++) h = Fnv1(h, (ULONGLONG)tr[ci]);
-            }
-        }
+        ReadTreeBrief(&tf, tr, 80, &tAt, &tSt);
+        h = Fnv1(h, (ULONGLONG)tSt * 137 + tf);
+        h = Fnv1(h, (ULONGLONG)tAt / 60);
+        for (i = 0; i < 8 && tr[i]; i++) h = Fnv1(h, (ULONGLONG)tr[i]);
     }
     for (i = 0; i < gViewCount && i < 16; i++) {
         h = Fnv1(h, gView[i].ts);
@@ -1795,6 +2924,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (dpi >= 96) gDpi = (int)dpi;
         MakeFonts();
+        MakeFonts2();
 
         GetModuleFileNameW(NULL, gDir, MAX_PATH);
         {
@@ -1803,21 +2933,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         LoadPaths();
         OpenBus();
+        MaintLoad();
         SetTimer(h, TIMER_TICK, 1000, NULL);
+        SetTimer(h, TIMER_ANIM, 30, NULL);
         return 0;
     }
 
     case WM_ERASEBKGND:
-        return 1;                        /* 关键：不要让系统擦背景 */
+        return 1;
 
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(h, &ps);
         {
             RECT rc = ps.rcPaint;
-            if (rc.right <= rc.left || rc.bottom <= rc.top) {
-                GetClientRect(h, &rc);
-            }
+            if (rc.right <= rc.left || rc.bottom <= rc.top) GetClientRect(h, &rc);
             PaintNow(dc, &rc);
         }
         EndPaint(h, &ps);
@@ -1835,6 +2965,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_TIMER:
         if (wp == TIMER_TICK) Tick();
+        else if (wp == TIMER_ANIM) {
+            if (Animating()) InvalidateRect(h, NULL, FALSE);
+        }
         return 0;
 
     case WM_SHOWWINDOW:
@@ -1849,6 +2982,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         RECT* r = (RECT*)lp;
         gDpi = HIWORD(wp);
         MakeFonts();
+        MakeFonts2();
         SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         InvalidateRect(h, NULL, FALSE);
@@ -1857,8 +2991,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mm = (MINMAXINFO*)lp;
-        mm->ptMinTrackSize.x = D(880);
-        mm->ptMinTrackSize.y = D(600);
+        mm->ptMinTrackSize.x = D(900);
+        mm->ptMinTrackSize.y = D(620);
         return 0;
     }
 
@@ -1870,6 +3004,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         idx = HitAt(pt);
         if (idx != gHover) {
             gHover = idx;
+            gHoverSince = GetTickCount64();
             SetCursor(LoadCursor(NULL, (idx >= 0) ? IDC_HAND : IDC_ARROW));
             InvalidateRect(h, NULL, FALSE);
         }
@@ -1896,6 +3031,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         pt.x = GET_X_LPARAM(lp);
         pt.y = GET_Y_LPARAM(lp);
         gPress = HitAt(pt);
+        gPressSince = GetTickCount64();
+        InvalidateRect(h, NULL, FALSE);
         return 0;
     }
 
@@ -1907,14 +3044,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         idx = HitAt(pt);
         if (idx >= 0 && idx == gPress) RunAction(idx);
         gPress = -1;
+        InvalidateRect(h, NULL, FALSE);
         return 0;
     }
 
     case WM_MOUSEWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
-        RECT cr;
-        GetClientRect(h, &cr);
-        gScroll -= (delta / WHEEL_DELTA) * D(64);
+        gScroll -= (delta / WHEEL_DELTA) * D(72);
         if (gScroll < 0) gScroll = 0;
         InvalidateRect(h, NULL, FALSE);
         return 0;
@@ -1922,11 +3058,20 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) { DestroyWindow(h); return 0; }
-        if (wp == VK_F5) { CollectItems(); SetHint(L"已刷新"); return 0; }
+        if (wp == VK_F5) { CollectItems(); MaintLoad(); SetHint(L"已刷新"); return 0; }
+        if (wp == VK_LEFT || wp == VK_RIGHT) {
+            int p = gPage;
+            if (wp == VK_LEFT && p > 0) p--;
+            if (wp == VK_RIGHT && p < 2) p++;
+            NavTo(p);
+            return 0;
+        }
+        if (wp == VK_BACK && gPage == PG_SEAL) { NavTo(PG_TOOLS); return 0; }
         return 0;
 
     case WM_DESTROY:
         KillTimer(h, TIMER_TICK);
+        KillTimer(h, TIMER_ANIM);
         PostQuitMessage(0);
         return 0;
     }
@@ -1943,16 +3088,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show)
     UNREFERENCED_PARAMETER(cmd);
     gInst = inst;
 
-    /* 按系统 DPI 自己布板，别让系统把整窗拉伸变糊 */
-    SetProcessDPIAware();
+    /* 每显示器 DPI 感知：125%/150% 下文字不再被系统整窗拉伸变糊 */
+    {
+        typedef BOOL (WINAPI* PFN_SetCtx)(DPI_AWARENESS_CONTEXT);
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        PFN_SetCtx f = u ? (PFN_SetCtx)(void*)GetProcAddress(u, "SetProcessDpiAwarenessContext") : NULL;
+        if (!f || !f(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) SetProcessDPIAware();
+    }
 
-    /* 单实例：已经开着就把自己关掉，避免用户误开一堆窗口 */
     {
         HANDLE mtx = CreateMutexW(NULL, TRUE, L"Global\\SbgPanel_v28");
         if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
             HWND old = FindWindowW(L"SbgPanelWnd", NULL);
-            /* v2.70（P01）：最小化的旧窗口要先恢复，否则 SetForegroundWindow
-               只会让任务栏闪一下，窗口仍然缩在下面，看起来像"点了没反应"。 */
             if (old) {
                 if (IsIconic(old)) ShowWindow(old, SW_RESTORE);
                 SetForegroundWindow(old);
@@ -1968,22 +3115,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show)
     wc.hInstance = inst;
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     wc.lpszClassName = L"SbgPanelWnd";
-    wc.hbrBackground = NULL;             /* 关键：不设背景刷 */
-    icon = LoadIcon(NULL, IDI_SHIELD);
+    wc.hbrBackground = NULL;
+    icon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(IDI_SBGAPP), IMAGE_ICON, 0, 0,
+                             LR_DEFAULTSIZE | LR_SHARED);
+    if (!icon) icon = LoadIcon(NULL, IDI_SHIELD);   /* 资源缺失时退回系统盾牌 */
     wc.hIcon = icon;
     wc.hIconSm = icon;
     if (!RegisterClassExW(&wc)) return 1;
 
-    /* 先隐藏创建，画好首帧再显示，去掉启动白框 */
     gHwnd = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName,
-                            L"系统基线保护器 · 系统目录只读保护",
+                            L"系统基线保护器 · 控制面板",
                             WS_OVERLAPPEDWINDOW,
-                            CW_USEDEFAULT, CW_USEDEFAULT, 960, 640,
+                            CW_USEDEFAULT, CW_USEDEFAULT, 1180, 800,
                             NULL, NULL, inst, NULL);
     if (!gHwnd) return 1;
 
-    /* 尺寸/位置自己算：按窗口所在显示器的 DPI 缩放，并夹在工作区内，
-       避免 CW_USEDEFAULT 把窗口压到任务栏底下（底栏会被挡住）。 */
     {
         HMONITOR mon = MonitorFromWindow(gHwnd, MONITOR_DEFAULTTOPRIMARY);
         MONITORINFO mi;
@@ -1993,30 +3139,35 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show)
         gDpi = (int)GetDpiForWindow(gHwnd);
         if (gDpi <= 0) gDpi = 96;
         MakeFonts();
+        MakeFonts2();
 
         if (!GetMonitorInfoW(mon, &mi)) {
             mi.rcWork.left = 0; mi.rcWork.top = 0;
             mi.rcWork.right = GetSystemMetrics(SM_CXSCREEN);
             mi.rcWork.bottom = GetSystemMetrics(SM_CYSCREEN);
         }
-        ww = D(1120);
-        wh = D(780);
-        /* 首窗别撑满工作区：125% 缩放下 1120 DIP = 1400 像素，1536 宽的屏上
-           几乎顶满，用户想挪都没地方挪。留出 12% 的余量，窗口才有"可拖动"的空间。 */
-        if (ww > (mi.rcWork.right - mi.rcWork.left) * 88 / 100)
-            ww = (mi.rcWork.right - mi.rcWork.left) * 88 / 100;
-        if (wh > (mi.rcWork.bottom - mi.rcWork.top) * 90 / 100)
-            wh = (mi.rcWork.bottom - mi.rcWork.top) * 90 / 100;
-        if (ww < D(880)) ww = D(880);
-        if (wh < D(600)) wh = D(600);
-        if (ww > mi.rcWork.right - mi.rcWork.left) ww = mi.rcWork.right - mi.rcWork.left;
-        if (wh > mi.rcWork.bottom - mi.rcWork.top) wh = mi.rcWork.bottom - mi.rcWork.top;
+        ww = D(1180);
+        wh = D(800);
+        if (ww > (mi.rcWork.right - mi.rcWork.left) * 90 / 100)
+            ww = (mi.rcWork.right - mi.rcWork.left) * 90 / 100;
+        if (wh > (mi.rcWork.bottom - mi.rcWork.top) * 92 / 100)
+            wh = (mi.rcWork.bottom - mi.rcWork.top) * 92 / 100;
+        if (ww < D(900)) ww = D(900);
+        if (wh < D(620)) wh = D(620);
 
         SetWindowPos(gHwnd, NULL,
                      mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - ww) / 2,
                      mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - wh) / 2,
-                     ww, wh,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+                     ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    /* 标题栏跟随 Fluent 浅色（Win11 生效，Win10 返回失败不影响） */
+    {
+        BOOL dark = FALSE;
+        COLORREF cap = RGB(250, 251, 253), txt = RGB(28, 32, 38);
+        DwmSetWindowAttribute(gHwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
+        DwmSetWindowAttribute(gHwnd, 35 /*DWMWA_CAPTION_COLOR*/, &cap, sizeof(cap));
+        DwmSetWindowAttribute(gHwnd, 36 /*DWMWA_TEXT_COLOR*/, &txt, sizeof(txt));
     }
 
     ShowWindow(gHwnd, show ? show : SW_SHOWNORMAL);

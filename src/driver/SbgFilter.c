@@ -118,6 +118,30 @@ static KSPIN_LOCK              gEventLock;
 
 static SBG_PREFIX              gProtect[SBG_MAX_PATHS];
 
+/* v2.82（G6，方案 B）：**已重定向前缀（放行）表**。
+   背景（VM 实测，2026-12-29）：C:\Windows\System32\catroot2 已经搬到
+   C:\SbgData\Sys\catroot2 并留了目录联接，普通写入走联接没问题，但
+   CryptoAPI 的 catdbcli.cpp #119 一直报 0x00000013（= ERROR_WRITE_PROTECT，
+   和我们密封态的拒绝码同值）。
+
+   根因不是"改名"，也不是"归一化名不穿越联接"（那条旧表述已撤回）：
+   同卷联接的第一次 IRP_MJ_CREATE 拿到的是**联接之前的原名**，NTFS 这时
+   返回 STATUS_REPARSE，I/O 管理器随后用真实目标路径重新发第二次 CREATE。
+   于是第一次 Pre-Create 递进来的名字就是 \Windows\System32\catroot2\...
+   —— 在本产品眼里它就是"要写验签库"，密封态直接判死，操作整体中止，
+   第二次 CREATE 根本没机会发生。
+
+   处理办法（审计建议的方案 B）：由服务在**确认联接确实指向我们的
+   cacheroot** 之后，把这些"源前缀"下发给驱动；驱动在密封/审批快路径上
+   见到这些前缀就放行，交给 NTFS 去做 STATUS_REPARSE。真正落盘的路径是
+   C:\SbgData\Sys\...，本来就不在保护范围，所以放行的是"这条逻辑路径"，
+   不是"验签库本体"。
+   残余风险（已在缺陷清单里写明）：管理员若手工拆掉联接而不通知服务，
+   现实目录会重新暴露在 System32 下，而这张表在服务下一轮复核之前仍然
+   会把写入放过去。所以服务每次推送配置都重发这张表，并在复核发现联接
+   与目标不一致时立即清空（推 ClearPaths=1 的空表）。 */
+static SBG_PREFIX              gRedirOk[SBG_MAX_REDIRECT];
+
 static ULONG                   gSessionPids[256];
 /* v2.70（D01）：PID 复用洞。原来"记住这个进程"只往 gSessionPids 里塞一个 PID，
    而 Windows 的 PID 是回收复用的：被记住的 pid 一旦退出，系统很快把同一个 pid
@@ -132,6 +156,9 @@ static volatile LONG           gImageWhitelistCount = 0;
    这个顺序本身是对的（读者不会读到没填的槽），但两个写者并发时会抢同一个下标。
    用一把自旋锁把写者串起来；读者仍然无锁。 */
 static KSPIN_LOCK              gWlLock;
+/* v2.82（G8）：配置表（保护前缀 / 重定向放行前缀）的写者锁。
+   原来 SET_CONFIG 清表与 ADD_PATH 填槽都是裸写，两个并发下发能撞同一个空槽。 */
+static KSPIN_LOCK              gCfgLock;
 
 /* 开机早期先跑 AUDIT（只记录、不拦不挂起）：这段时间 SbgService 可能还没连上，
    若一上来就是 NORMAL（挂起等审批）或 SEALED（直接拒），开机过程中
@@ -274,6 +301,10 @@ static VOID SbgTrace(_In_ PCSTR Tag, _In_ ULONG A, _In_ ULONG B)
     if (InterlockedCompareExchange(&gTraceOn, 0, 0) == 0 || !gTraceFile) return;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
     n = InterlockedIncrement(&gTraceLines);
+    /* v2.82k（收尾）：N12 调试期的"全量落盘"已收回生产口径 1/64 采样。
+       调试期的全开在测试机上一次开机就写出几十万行、几十 MB，把 C:\SbgData 撑起来，
+       而且 trace 写入本身要走 ZwWriteFile，全开会实打实地拖慢开机。
+       生产口径：前 4000 行全留（开机首次判定链最值得看），之后每 64 行留 1 行。 */
     if (n > 4000 && (n % 64) != 0) return;
 
     ms = (KeQueryInterruptTime() - gTraceStart) / 10000ULL;
@@ -627,6 +658,20 @@ static BOOLEAN SbgIsExempt(_In_reads_(Len) const WCHAR* Rel, USHORT Len)
     return FALSE;
 }
 
+/* v2.82（G6）：命中"已重定向前缀"就算放行（见 gRedirOk 的长注释）。
+   按路径分量匹配（SbgPrefixMatch 要求边界正好落在分隔符上），
+   所以 \Windows\System32\catroot2 不会把 catroot2b 之类兄弟目录带进来。 */
+static BOOLEAN SbgRedirectedPrefix(_In_reads_(Len) const WCHAR* Rel, USHORT Len)
+{
+    ULONG i;
+    if (!Rel || !Len) return FALSE;
+    for (i = 0; i < (ULONG)SBG_MAX_REDIRECT; i++) {
+        if (!gRedirOk[i].Used) continue;
+        if (SbgPrefixMatch(Rel, Len, gRedirOk[i].Text, gRedirOk[i].Length)) return TRUE;
+    }
+    return FALSE;
+}
+
 /*============================================================================
   v2.52（E91）：豁免区的"可执行载荷"再收紧一层
   ----------------------------------------------------------------------------
@@ -719,6 +764,65 @@ static BOOLEAN SbgExemptAllows(_In_reads_(Len) const WCHAR* Rel, USHORT Len)
     if (SbgExecExt(Rel, Len)) return FALSE;
 
     return TRUE;
+}
+
+static BOOLEAN SbgIsProtected(_In_reads_(Len) const WCHAR* Rel, USHORT Len);
+
+/* v2.82a（重启后实测，VM 2026-12-29 早上）：改名的"目的地"解析失败时，
+   先看信息缓冲里那个名字本身能不能认出保护区，不依赖 FltGetDestinationFileNameInformation。
+   起因：v2.82 的 G3 把"目的地解析失败"一律 fail-closed，结果开机后 msedge.exe
+   在自己用户目录里做 LevelDB/缓存改名（CURRENT、LOG.old 这一族），
+   每次都解析失败 → 6 分钟拒了 3.4 万次（实测约 94 次/秒），
+   浏览器自己的存储被反复打断。防护对象是"把内容弄进 \Windows 的那一次改名"，
+   不是整个系统的每一次改名。
+   这里只做"文本层"判断，并且只在 RootDirectory 为空（绝对路径）时用：
+     · FileName 形如 \??\C:\Windows\System32\x 或 \Device\HarddiskVolumeN\Windows\...
+     · 从每一个反斜杠位置起，用同一套 SbgIsProtected 判前缀（大小写不敏感、要求边界）
+   相对名字（RootDirectory != NULL）无法在文本层拼出全路径，交给源路径判定。
+   误判方向是"多拒"而不是"少拒"：只有名字里真的出现受保护前缀才会命中。 */
+static BOOLEAN SbgDestAbsoluteNameProtected(_In_ PFLT_CALLBACK_DATA Data, _In_ ULONG cls,
+                                            _Out_opt_ PBOOLEAN Decided)
+{
+    PUCHAR buf;
+    ULONG len, nameLen, off, hdrOff = 0, n, i;
+    HANDLE root;
+    PWSTR name;
+
+    if (Decided) *Decided = FALSE;
+    /* v2.82i：Ex 版不再加 sizeof(ULONG)。实测证据：加 4 之后把名字头两个字符
+       "\?"（0x3F005C=4128860）读成了 FileNameLength，Ex 类改名的目的地永远解析不出。
+       Win10 RS1 起内核 FILE_RENAME_INFORMATION 已并入 Flags 联合体
+       （Flags@0 / RootDirectory@8 / FileNameLength@16 / FileName@20），
+       与 FILE_RENAME_INFORMATION_EX 完全同构，偏移一致。 */
+    if (cls != FileRenameInformation && cls != FileRenameInformationEx &&
+        cls != FileLinkInformation && cls != FileLinkInformationEx) return FALSE;
+
+    off = hdrOff + FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName);
+    buf = (PUCHAR)Data->Iopb->Parameters.SetFileInformation.InfoBuffer;
+    len = Data->Iopb->Parameters.SetFileInformation.Length;
+    if (!buf || len < off) return FALSE;
+
+    root = *(HANDLE*)(buf + hdrOff + FIELD_OFFSET(FILE_RENAME_INFORMATION, RootDirectory));
+    nameLen = *(ULONG*)(buf + hdrOff + FIELD_OFFSET(FILE_RENAME_INFORMATION, FileNameLength));
+    name = (PWSTR)(buf + off);
+    if (root != NULL) return FALSE;                       /* 相对句柄：文本层拼不出全路径 */
+    if (nameLen == 0 || (nameLen & 1) || len < off + nameLen) return FALSE;
+
+    /* v2.82h（N12 误拒收口）：绝对名的文本层结论是**可信的正反两面**——
+       扫完所有 '\' 起点都没有受保护前缀，就意味着"目的地确实不在保护区"，
+       这条结论可以直接回传给调用点把 DestKnown 置真。
+       起因（实测 2828，测试机 07:59）：Doubao.exe 在自己 profile 里改名
+       ahanet\local_prefs.json 一族被拒 —— FltGetDestinationFileNameInformation
+       对这类改名失败、RootDirectory 又是 NULL（绝对名），调用点于是按
+       "目的地判不出来" fail-closed 拒掉。 */
+    if (Decided) *Decided = TRUE;
+    n = nameLen / 2;
+    if (n > 520) n = 520;                                 /* 与 SBG_MAX_PATH 同量级，够用 */
+    for (i = 0; i < n; i++) {
+        if (name[i] == L'\\' && (n - i) >= 2 &&
+            SbgIsProtected(name + i, (USHORT)(n - i))) return TRUE;
+    }
+    return FALSE;
 }
 
 static BOOLEAN SbgIsProtected(_In_reads_(Len) const WCHAR* Rel, USHORT Len)
@@ -825,15 +929,95 @@ static BOOLEAN SbgRelUnderWinDir(_In_ PCWSTR Rel, _In_ USHORT Len)
     return (Rel[8] == L'\\');
 }
 
+/* v2.82k：为拒绝日志取“目的地”的绝对路径。
+   起源：改名类拒绝只带源路径，日志里写着 `[拒绝] 改名 SbgCli.exe :: \Users\...\a.txt`，
+   而在密封态被拒的真实理由是目的地落在 \Windows\System32 里。取证时看到源路径，
+   很容易判成误拦（本轮之前已经两次被这样带偏）。
+   口径：
+     · 只处理改名/建链这几个类（其它类没有目的地可言）；
+     · 目的地自带绝对路径（以 \ 或驱动盘符开头）才回传，避免拼出半截名字；
+     · 带 RootDirectory 的相对名（原生 NtSetInformationFile + 父目录句柄，2829 实测过这条
+       攻击面）走 FltGetDestinationFileNameInformation 还原；只在**拒绝路径**上做这件
+       额外 I/O，正常放行的请求一律不碰，所以不会拖慢热路径。 */
+static BOOLEAN SbgDestLogPath(_In_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJECTS FltObjects,
+                             _In_ ULONG cls, _Out_writes_(cch) PWSTR Out, _In_ ULONG cch)
+{
+    PUCHAR buf;
+    ULONG  len, nameLen, off;
+    HANDLE root;
+    PWSTR  name;
+
+    if (!Out || cch == 0) return FALSE;
+    Out[0] = L'\0';
+    if (cls != FileRenameInformation && cls != FileRenameInformationEx &&
+        cls != FileLinkInformation && cls != FileLinkInformationEx) return FALSE;
+
+    off = FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName);
+    buf = (PUCHAR)Data->Iopb->Parameters.SetFileInformation.InfoBuffer;
+    len = Data->Iopb->Parameters.SetFileInformation.Length;
+    if (!buf || len < off) return FALSE;
+    root = *(HANDLE*)(buf + FIELD_OFFSET(FILE_RENAME_INFORMATION, RootDirectory));
+    nameLen = *(ULONG*)(buf + FIELD_OFFSET(FILE_RENAME_INFORMATION, FileNameLength));
+    name = (PWSTR)(buf + off);
+    if (nameLen < 2 || (nameLen & 1) || nameLen > 0xFFFE || len < off + nameLen) return FALSE;
+
+    if (root != NULL) {
+        /* v2.82k：根句柄 + 相对名的形态，交给 FLTMGR 自己还原成规范化名字，
+           再抽成卷内相对路径（`\Windows\System32\x`）。失败就老实返回 FALSE。 */
+        PFLT_FILE_NAME_INFORMATION dni = NULL;
+        NTSTATUS st;
+        if (!FltObjects || !FltObjects->Instance) return FALSE;
+        st = FltGetDestinationFileNameInformation(FltObjects->Instance, FltObjects->FileObject,
+                                                  root, name, nameLen,
+                                                  FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &dni);
+        if (!NT_SUCCESS(st) || !dni) {
+            SbgTrace("DLPATH", (ULONG)st, nameLen);
+            return FALSE;
+        }
+        {
+            PWSTR rel = NULL;
+            USHORT rl = 0;
+            SbgRelativePath(&dni->Name, &rel, &rl);
+            if (rel && rl > 0) RtlStringCchCopyNW(Out, cch, rel, rl);
+        }
+        FltReleaseFileNameInformation(dni);
+        return Out[0] != L'\0';
+    }
+    if (nameLen < 6) return FALSE;
+
+    /* 形态必须是绝对：`\??\C:\...` / `\\?\C:\...` / `C:\...` / `\Windows\...`
+       前两种把前缀剥掉再抄；其余原样抄。 */
+    {
+        ULONG i = 0, start = 0;
+        if (nameLen >= 8 && name[0] == L'\\' && name[1] == L'?' && name[2] == L'?' && name[3] == L'\\') start = 4;
+        else if (nameLen >= 8 && name[0] == L'\\' && name[1] == L'\\' && name[2] == L'?' && name[3] == L'\\') start = 4;
+        if (nameLen - start * 2 < 4) return FALSE;
+        if (name[start] != L'\\' && !(name[start + 1] == L':')) return FALSE;
+        for (i = start; i * 2 < nameLen && (i - start) + 1 < cch; i++) Out[i - start] = name[i];
+        Out[(i - start) < cch ? (i - start) : (cch - 1)] = L'\0';
+    }
+    return Out[0] != L'\0';
+}
+
 /* 目的地是否落在保护区：改名和硬链接的“新名字”藏在 InfoBuffer 里，
    文件对象自己的路径还是老路径（通常就在用户可写目录）。
    不单独解析这一份，mklink /H C:\Windows\System32\x.dll <用户目录>\a.dll
-   这类攻击就能在保护目录里凭空造出一个内容受控的文件。 */
+   这类攻击就能在保护目录里凭空造出一个受控文件。 */
 static BOOLEAN SbgDestProtected(_In_ PFLT_CALLBACK_DATA Data,
                                 _In_ PCFLT_RELATED_OBJECTS FltObjects,
                                 _In_ ULONG cls,
-                                _Out_opt_ PBOOLEAN DestExempt)
+                                _Out_opt_ PBOOLEAN DestExempt,
+                                _Out_opt_ PBOOLEAN DestUnknown,
+                                _Out_opt_ PBOOLEAN DestKnown)
 {
+    /* v2.82d（N12 第二刀）：再加一个"目的地**确实判出来了**"的正向结论。
+       起因（实测，构建戳 2823）：Move-Item / cmd move 把文件搬进 System32 仍然成功。
+       因为本函数有一条静默失败路径 —— 解析"成功"但 SbgRelativePath 抽不出卷内相对名
+       （rel == NULL / rl == 0）时，既不置 DestUnknown、也不置 hit，
+       调用点看到"不未知、不受保护"就当用户区内部改名放行。
+       现在把"解析成功且拿到相对名"这件事显式回传 DestKnown；
+       调用点的判据从"是否未知"改成"是否已知不受保护"，任何没被判明的目的地
+       在密封态一律拒。 */
     /* v2.74n：多回一个"目的地本身在豁免区里"的结论。
        起因是实测误拦（测试机 SbgService.log，开机后 09:26:35 / 09:27:17）：
          [拒绝] 改名  C:\Windows\System32\wbem\WmiApSrv.exe :: \Windows\INF\WmiApRpl\WmiApRpl.ini
@@ -845,31 +1029,56 @@ static BOOLEAN SbgDestProtected(_In_ PFLT_CALLBACK_DATA Data,
        于是 WmiApSrv 一过开机 60 秒窗口就被判拒。
        这里把"目的地豁免"单独回传，让调用点能直接认下"豁免区内部改名"。 */
     if (DestExempt) *DestExempt = FALSE;
+    if (DestUnknown) *DestUnknown = FALSE;
     PUCHAR buf;
-    ULONG len, nameLen;
+    ULONG len, nameLen, off, hdrOff = 0;
     HANDLE root;
     PWSTR name;
     PFLT_FILE_NAME_INFORMATION ni = NULL;
     BOOLEAN hit = FALSE;
+    BOOLEAN destKnownFlag = FALSE;   /* v2.82f：调试用，和出参 DestKnown 同步 */
     NTSTATUS st;
 
-    /* 非 Ex 版：0=ReplaceIfExists 8=RootDirectory 16=FileNameLength 20=FileName
-       Ex 版开头多一个 ULONG Flags，后面偏移恰好一致 */
+    /* v2.82（G3）：原来把这两个偏移写死成 8/16/20；现在一律用
+       FILE_RENAME_INFORMATION 自带的字段偏移，不再做任何手工平移。
+    v2.82i：Ex 版不再加 sizeof(ULONG)。实测证据：加 4 之后把名字头两个字符
+       "\?"（0x3F005C=4128860）读成了 FileNameLength，Ex 类改名的目的地永远解析不出。
+       Win10 RS1 起内核 FILE_RENAME_INFORMATION 已并入 Flags 联合体
+       （Flags@0 / RootDirectory@8 / FileNameLength@16 / FileName@20），
+       与 FILE_RENAME_INFORMATION_EX 完全同构，偏移一致。 */
+    off = hdrOff + FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName);
     if (cls != FileRenameInformation && cls != FileRenameInformationEx &&
         cls != FileLinkInformation && cls != FileLinkInformationEx) return FALSE;
 
+    /* v2.82e（N12）：DestKnown 只在"确实是改名/建链"这一类里复位，
+       且必须放在上面的 class 闸之后 —— 否则删除/截断/改属性请求也会被
+       清成"目的地未判明"，把调用点带进密封态直接拒的分支。 */
+    if (DestKnown) *DestKnown = FALSE;
+
     buf = (PUCHAR)Data->Iopb->Parameters.SetFileInformation.InfoBuffer;
     len = Data->Iopb->Parameters.SetFileInformation.Length;
-    if (!buf || len < 20) return FALSE;
-    root = *(HANDLE*)(buf + 8);
-    nameLen = *(ULONG*)(buf + 16);
-    name = (PWSTR)(buf + 20);
-    if (nameLen == 0 || (nameLen & 1) || nameLen > 0xFFFE || len < 20 + nameLen) return FALSE;
+    /* v2.82（G3）：解析不出来**不等于"目的地不受保护"**。
+       旧代码所有失败分支都 return FALSE，调用点拿到 FALSE 就按"目的地没问题"
+       继续走 Skippable → 放行。攻击者只要构造一个我们解析不了的信息缓冲，
+       就把"目的地是否在保护区"这道闸整个短路。现在失败一律回传 DestUnknown，
+       由调用点按"目的地未知"处理（密封态直接拒，审批态才排队）。 */
+    if (!buf || len < off) { if (DestUnknown) *DestUnknown = TRUE; return FALSE; }
+    root = *(HANDLE*)(buf + hdrOff + FIELD_OFFSET(FILE_RENAME_INFORMATION, RootDirectory));
+    nameLen = *(ULONG*)(buf + hdrOff + FIELD_OFFSET(FILE_RENAME_INFORMATION, FileNameLength));
+    name = (PWSTR)(buf + off);
+    if (nameLen == 0 || (nameLen & 1) || nameLen > 0xFFFE || len < off + nameLen) {
+        if (DestUnknown) *DestUnknown = TRUE;
+        return FALSE;
+    }
 
     st = FltGetDestinationFileNameInformation(FltObjects->Instance, FltObjects->FileObject,
                                               root, name, nameLen,
                                               FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &ni);
-    if (!NT_SUCCESS(st) || !ni) return FALSE;
+    if (!NT_SUCCESS(st) || !ni) {
+        SbgTrace("DFAIL", (ULONG)st, nameLen);      /* v2.82e 调试：目的地名解析失败 */
+        if (DestUnknown) *DestUnknown = TRUE;
+        return FALSE;
+    }
 
     /* v2.51（E15）：这里原来又手写了一遍"跳过 \Device\<卷名>，取第二个反斜杠"。
        和 E02 同一个毛病：名字形态一变就抽不出来，等于硬链接/改名直接放行。
@@ -879,12 +1088,15 @@ static BOOLEAN SbgDestProtected(_In_ PFLT_CALLBACK_DATA Data,
         USHORT rl = 0;
         SbgRelativePath(&ni->Name, &rel, &rl);
         if (rel && rl > 0) {
+            destKnownFlag = TRUE;
+            if (DestKnown) *DestKnown = TRUE;         /* v2.82d：目的地判明了 */
             if (SbgExemptAllows(rel, rl)) {
                 if (DestExempt) *DestExempt = TRUE;
             } else if (SbgIsProtected(rel, rl)) {
                 hit = TRUE;
             }
         }
+        SbgTrace("DNAME", (ULONG)rl, (ULONG)ni->Name.Length);   /* v2.82e 调试 */
     }
     FltReleaseFileNameInformation(ni);
 
@@ -906,6 +1118,124 @@ static BOOLEAN SbgDestProtected(_In_ PFLT_CALLBACK_DATA Data,
             FltReleaseFileNameInformation(src);
         }
     }
+    SbgTrace("DEND", ((hit ? 1ul : 0ul) | (destKnownFlag ? 2ul : 0ul)),
+             (ULONG)(ULONG_PTR)PsGetCurrentProcessId());   /* v2.82f 调试 */
+    return hit;
+}
+
+/* v2.82b（N12，实测绕过的正面修复）：把"目的父目录句柄 + 相对目的名"拼成全路径再判保护区。
+
+   实测绕过（VM 2026-12-29 07:40，构建戳 2822）：
+     Move-Item C:\Users\Administrator\sbgtest\mv1.txt C:\Windows\System32\sbg_mv.txt  → 成功
+     cmd move /y 同一路径 → 成功（rc=0）
+     Move-Item <用户区目录> C:\Windows\System32\sbg_dir1 → 成功
+   结果：未签名的 pwsh 在 System32 里凭空种出文件/目录（可继续往 DLL 预加载、服务映像劫持走）。
+   drv_trace 证据：同一时刻只有一条 `DESUNK_PASS`，说明走了 v2.82a 那条
+   "目的地解析失败 + 源不在保护区 → 当作都在用户区，放行"的旁路。
+
+   原因：跨目录改名走 NtSetInformationFile(FileRenameInformation)，目的名是
+   **相对目的父目录句柄的短名**（RootDirectory != NULL，FileName = "x.dll"）。
+   这种形态下 FltGetDestinationFileNameInformation 实测返回失败 →
+   SbgDestProtected 只能回 "目的地未知"；而 SbgDestAbsoluteNameProtected 在
+   RootDirectory != NULL 时按设计直接放弃（文本层拼不出全路径）。
+
+   这里补一条独立解析，不依赖 FltGetDestinationFileNameInformation：
+     ① ObReferenceObjectByHandle(RootDirectory) 拿目的父目录的 FILE_OBJECT；
+     ② FltGetFileNameInformationUnsafe 取它的规范化名（\Device\HarddiskVolumeN\Windows\System32）；
+     ③ SbgRelativePath 转成卷内相对路径，拼上 FileName；
+     ④ 用同一套 SbgIsProtected / SbgBootZone 判前缀（有豁免区则放行）。
+   解析成功 *Resolved = TRUE；失败保持 FALSE，由调用点在密封态按只读介质拒。
+   只在前述 FltGetDestinationFileNameInformation 已经失败时才调用，正常路径零开销。 */
+static BOOLEAN SbgDestViaRootHandle(_In_ PFLT_CALLBACK_DATA Data,
+                                    _In_ PCFLT_RELATED_OBJECTS FltObjects,
+                                    _In_ ULONG cls,
+                                    _Out_ PBOOLEAN Resolved)
+{
+    PUCHAR buf;
+    ULONG len, nameLen, off, hdrOff = 0, i, nc;
+    HANDLE root;
+    PWSTR name;
+    PVOID obj = NULL;
+    PFILE_OBJECT dirFo = NULL;
+    PFLT_FILE_NAME_INFORMATION ni = NULL;
+    PWSTR rel = NULL, full = NULL;
+    USHORT rl = 0;
+    NTSTATUS st;
+    BOOLEAN hit = FALSE;
+
+    *Resolved = FALSE;
+    /* v2.82i：Ex 版不再加 sizeof(ULONG)。实测证据：加 4 之后把名字头两个字符
+       "\?"（0x3F005C=4128860）读成了 FileNameLength，Ex 类改名的目的地永远解析不出。
+       Win10 RS1 起内核 FILE_RENAME_INFORMATION 已并入 Flags 联合体
+       （Flags@0 / RootDirectory@8 / FileNameLength@16 / FileName@20），
+       与 FILE_RENAME_INFORMATION_EX 完全同构，偏移一致。 */
+    if (cls != FileRenameInformation && cls != FileRenameInformationEx &&
+        cls != FileLinkInformation && cls != FileLinkInformationEx) return FALSE;
+    if (KeGetCurrentIrql() > APC_LEVEL) return FALSE;
+
+    off = hdrOff + FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName);
+    buf = (PUCHAR)Data->Iopb->Parameters.SetFileInformation.InfoBuffer;
+    len = Data->Iopb->Parameters.SetFileInformation.Length;
+    if (!buf || len < off) { SbgTrace("RFAIL", 1, len); return FALSE; }
+
+    root = *(HANDLE*)(buf + hdrOff + FIELD_OFFSET(FILE_RENAME_INFORMATION, RootDirectory));
+    nameLen = *(ULONG*)(buf + hdrOff + FIELD_OFFSET(FILE_RENAME_INFORMATION, FileNameLength));
+    name = (PWSTR)(buf + off);
+    if (root == NULL) { SbgTrace("RFAIL", 2, nameLen); return FALSE; }   /* 绝对名：交给 SbgDestAbsoluteNameProtected */
+    if (nameLen == 0 || (nameLen & 1) || nameLen > 0xFFFE || len < off + nameLen) { SbgTrace("RFAIL", 3, nameLen); return FALSE; }
+
+    st = ObReferenceObjectByHandle(root, FILE_READ_ATTRIBUTES, *IoFileObjectType,
+                                  UserMode, &obj, NULL);
+    if (!NT_SUCCESS(st) || !obj) { SbgTrace("RFAIL", 4, (ULONG)st); return FALSE; }
+    dirFo = (PFILE_OBJECT)obj;
+
+    st = FltGetFileNameInformationUnsafe(dirFo, FltObjects->Instance,
+                                         FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT,
+                                         &ni);
+    if (!NT_SUCCESS(st) || !ni) {
+        ObDereferenceObject(dirFo);
+        SbgTrace("RFAIL", 5, (ULONG)st);
+        return FALSE;
+    }
+
+    SbgRelativePath(&ni->Name, &rel, &rl);
+    if (!rel || rl == 0 || rl >= (SBG_MAX_PATH - 2)) {
+        SbgTrace("RFAIL", 6, (ULONG)ni->Name.Length);
+        FltReleaseFileNameInformation(ni);
+        ObDereferenceObject(dirFo);
+        return FALSE;
+    }
+
+    nc = nameLen / sizeof(WCHAR);
+    if (nc > (SBG_MAX_PATH - 2)) nc = SBG_MAX_PATH - 2;
+    full = (PWSTR)ExAllocatePoolWithTag(NonPagedPool,
+                                        (rl + 2 + nc + 1) * sizeof(WCHAR), SBG_POOL_TAG);
+    if (!full) {
+        FltReleaseFileNameInformation(ni);
+        ObDereferenceObject(dirFo);
+        return FALSE;
+    }
+
+    for (i = 0; i < rl; i++) full[i] = rel[i];
+    if (full[rl - 1] != L'\\') full[rl++] = L'\\';
+    for (i = 0; i < nc; i++) {
+        WCHAR c = name[i];
+        if (c == L'/' && i == 0) continue;                /* 不会出现，防御一下 */
+        full[rl + i] = c;
+    }
+    rl = (USHORT)(rl + nc);
+    full[rl] = L'\0';
+
+    if (SbgExemptAllows(full, rl)) hit = FALSE;           /* 目的地在运行时豁免区：不算 */
+    else if (SbgBootZone(full, rl)) hit = TRUE;           /* 引导区：密封态零豁免，同一口径 */
+    else if (SbgIsProtected(full, rl)) hit = TRUE;
+
+    *Resolved = TRUE;
+    SbgTrace(hit ? "ROOTHIT" : "ROOTPASS", rl, (ULONG)(ULONG_PTR)PsGetCurrentProcessId());
+
+    ExFreePoolWithTag(full, SBG_POOL_TAG);
+    FltReleaseFileNameInformation(ni);
+    ObDereferenceObject(dirFo);
     return hit;
 }
 
@@ -1384,6 +1714,14 @@ typedef struct _SBG_INFO {
        换个能让名字查询失败的打开方式，就等于绕过只读语义。
        本轮先把它单列出来打 NAME0 痕迹做取证，判定口径留到有实测数据再收紧。 */
     BOOLEAN NameKnown;
+    /* v2.82（G4）：名字从哪条通道来的。
+         0 = 两条都没取到（NameKnown=FALSE）
+         1 = 归一化名（FLT_FILE_NAME_NORMALIZED）—— 已解析重解析点/挂载点
+         2 = 打开名（FLT_FILE_NAME_OPENED 回退）—— **保留联接之前的原始路径**
+       这两种名字在"路径是否受保护"上会得出相反结论，混用就是误判源。
+       旧代码只有一个 Rel 字段，来源信息在回退那一刻就丢了，事后无从判断
+       某个拒绝到底是"真的写了系统目录"还是"写的是经联接重定向的同一位置"。 */
+    UCHAR   NameSource;
 } SBG_INFO, *PSBG_INFO;
 
 static VOID SbgCollectInfo(_In_ PFLT_CALLBACK_DATA Data, _Out_ PSBG_INFO Info)
@@ -1392,6 +1730,7 @@ static VOID SbgCollectInfo(_In_ PFLT_CALLBACK_DATA Data, _Out_ PSBG_INFO Info)
     PEPROCESS proc;
     PCHAR base;
     NTSTATUS st;
+    UCHAR nameSrc = 0;              /* v2.82（G4）：名字来源三态，见 SBG_INFO.NameSource */
 
     RtlZeroMemory(Info, sizeof(*Info));
     Info->Pid = (ULONG)(ULONG_PTR)FltGetRequestorProcessId(Data);
@@ -1412,18 +1751,37 @@ static VOID SbgCollectInfo(_In_ PFLT_CALLBACK_DATA Data, _Out_ PSBG_INFO Info)
     st = FltGetFileNameInformation(Data, FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &ni);
     if (!NT_SUCCESS(st)) {
         /* v2.51：取不到归一化名时退一步用 OPENED 名再试一次。两者都能抽相对
-           路径；多一层退路就少一次"名字抽不出来 → 直接放行"的机会。 */
+           路径；多一层退路就少一次"名字抽不出来 → 直接放行"的机会。
+           v2.82（G4）：但两者的**语义并不等价** —— 归一化名会把重解析点/挂载点
+           解析成真实落点，打开名保留"用户用的那条路径"。回退成功时必须把这个
+           事实记进 Info->NameSource，否则上层无从判断"这条路径是不是被联接
+           重定向过的同一位置"，也就无法解释 catroot2 那类"目录已经搬到
+           C:\SbgData、驱动却仍按 \Windows\System32\catroot2 判拒"的现场。 */
         ni = NULL;
         st = FltGetFileNameInformation(Data, FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT, &ni);
+        if (NT_SUCCESS(st) && ni) nameSrc = 2;
+    } else {
+        nameSrc = 1;
     }
     if (NT_SUCCESS(st) && ni) {
         PWSTR rel; USHORT relLen;
         Info->NameKnown = TRUE;      /* v2.67（E120）：名字拿到了，只是可能不是卷内路径 */
+        Info->NameSource = nameSrc;
         SbgRelativePath(&ni->Name, &rel, &relLen);
         if (rel && relLen > 0 && relLen < SBG_MAX_PATH) {
             RtlCopyMemory(Info->Rel, rel, (SIZE_T)relLen * sizeof(WCHAR));
             Info->Rel[relLen] = L'\0';
             Info->RelLen = relLen;
+            /* v2.82（G4）取证：回退到打开名时留痕；如果这条原路径正好是
+               验签库（catroot2 / CatRoot），再单独打一条 CRT2O，用来确认
+               CryptoAPI 的 0x13 到底发生在"名字回退"这一档上。 */
+            if (nameSrc == 2) {
+                SbgTrace("NSOPEN", (ULONG)relLen, Info->Pid);
+                if (SBG_PRE(rel, relLen, L"\\Windows\\System32\\catroot2") ||
+                    SBG_PRE(rel, relLen, L"\\Windows\\System32\\CatRoot")) {
+                    SbgTrace("CRT2O", (ULONG)relLen, Info->Pid);
+                }
+            }
         }
         FltReleaseFileNameInformation(ni);
     }
@@ -1616,6 +1974,15 @@ static ULONG SbgSealedVerdict(_In_ PFLT_CALLBACK_DATA Data, _In_ PSBG_INFO Info)
         SbgDenyRemember(FltGetRequestorProcess(Data), Info->Pid);
         return SBG_SEAL_DENY;
     }
+    /* v2.82（G6，方案 B）：已重定向前缀放行。排在引导区之后（引导区零豁免）、
+       豁免之前——它们的性质不同：豁免是"这棵树本来就不保护"，这里是"这棵树
+       在磁盘上已经不在原地了，真实落点是我们自己的 cacheroot"。
+       trace 的 a 位记录名字来源（1=归一化 2=打开名），用来确认 catroot2 的
+       首次 CREATE 究竟走的是哪条通道。 */
+    if (SbgRedirectedPrefix(Info->Rel, Info->RelLen)) {
+        SbgTrace("REDIROK", (ULONG)Info->NameSource, Info->Pid);
+        return SBG_SEAL_ALLOW;
+    }
     /* v2.80（实测缺陷，P0）：豁免区（运行时状态区）必须在这条快路径上就放行。
        旧代码把「豁免」只写在各个 SbgPre* 处理器的硬规则分支里，密封快路径
        SbgSealedVerdict 里完全没有豁免概念，于是 v2.71 为
@@ -1728,6 +2095,10 @@ static BOOLEAN SbgRequesterTrusted(_In_ PFLT_CALLBACK_DATA Data, _In_ PSBG_INFO 
 static BOOLEAN SbgApprovalAutoAllow(_In_ PFLT_CALLBACK_DATA Data, _In_ PSBG_INFO Info)
 {
     if (InterlockedCompareExchange(&gMode, 0, 0) == SBG_MODE_SEALED) return FALSE;
+    if (!Info) return FALSE;
+    /* v2.82（G6）：已重定向前缀不算"无副作用探测"——它是正常业务写入，
+       目的地是我们的 cacheroot。这里先让开，后面 AutoAllow 会正式放行。 */
+    if (SbgRedirectedPrefix(Info->Rel, Info->RelLen)) return FALSE;
     return SbgRequesterTrusted(Data, Info);
 }
 
@@ -1755,6 +2126,9 @@ static BOOLEAN SbgApprovalFastDeny(_In_ PSBG_INFO Info)
 
     if (InterlockedCompareExchange(&gMode, 0, 0) == SBG_MODE_SEALED) return FALSE;
     if (!Info || !Info->RelLen) return FALSE;
+    /* v2.82（G6）：已重定向前缀属于"正常业务写入"，不是探测；不能在这里
+       秒拒（否则 catroot2 的首次 CREATE 又被判死，方案 B 白做）。 */
+    if (SbgRedirectedPrefix(Info->Rel, Info->RelLen)) return FALSE;
     for (i = 0; i < ARRAYSIZE(kNoAskDeny); i++) {
         /* v2.80a（D5 返工，VM 实测 2026-12-27）：这里**不能**用 SBG_PRE 宏。
            SBG_PLEN(s) 展开成 sizeof(s)/sizeof(WCHAR)-1，只对字面量成立；
@@ -1771,18 +2145,32 @@ static BOOLEAN SbgApprovalFastDeny(_In_ PSBG_INFO Info)
 }
 
 /* 落地“拒绝”：审计一条、计数、按只读介质报错 */
-static VOID SbgSealedDenyNow(_In_ PFLT_CALLBACK_DATA Data,
-                             _In_ PSBG_INFO Info,
-                             _In_ ULONG Operation,
-                             _In_ ULONG Extra)
+/* v2.82k：SbgAuditEventEx 的实体在下面（审计段），拒绝路径先用到它，这里补前置声明 */
+static VOID SbgAuditEventEx(_In_ PFLT_CALLBACK_DATA Data, _In_ PSBG_INFO Info, _In_ ULONG Operation,
+                            _In_ ULONG Extra, _In_opt_ PCWSTR AltPath, _In_ ULONG Flags);
+
+static VOID SbgSealedDenyNowEx(_In_ PFLT_CALLBACK_DATA Data,
+                              _In_ PSBG_INFO Info,
+                              _In_ ULONG Operation,
+                              _In_ ULONG Extra,
+                              _In_opt_ PCWSTR AltPath,
+                              _In_ ULONG Flags)
 {
-    SbgAuditEvent(Data, Info, SBG_OP_SEALED_BLOCK, Operation);
+    SbgAuditEventEx(Data, Info, SBG_OP_SEALED_BLOCK, Operation, AltPath, Flags);
     InterlockedIncrement(&gStatDenied);
     InterlockedIncrement(&gStatSealed);
     SbgTrace("DENY", Operation, Info->Pid);
 
     Data->IoStatus.Status = STATUS_MEDIA_WRITE_PROTECTED;   /* 与真实只读介质完全一致的报错 */
     Data->IoStatus.Information = 0;
+}
+
+static VOID SbgSealedDenyNow(_In_ PFLT_CALLBACK_DATA Data,
+                             _In_ PSBG_INFO Info,
+                             _In_ ULONG Operation,
+                             _In_ ULONG Extra)
+{
+    SbgSealedDenyNowEx(Data, Info, Operation, Extra, NULL, 0);
 }
 
 /*============================== 注册表关键区 ==============================*/
@@ -1980,7 +2368,30 @@ static BOOLEAN SbgImageUnderWindows(_In_ PEPROCESS proc)
         L"\\WINDOWS\\PCHEALTH",
         L"\\WINDOWS\\SERVICEPROFILES",
         L"\\WINDOWS\\TASKS",
-        L"\\PROGRAMDATA\\MICROSOFT\\WINDOWS DEFENDER\\SCANS"
+        L"\\PROGRAMDATA\\MICROSOFT\\WINDOWS DEFENDER\\SCANS",
+        /* v2.82（G9）：下面这批是 SbgIsExempt() 早就明文豁免、而这张表漏掉的。
+           后果不是"能执行"，而是**身份误判**：落在这些目录里的 .exe 会被
+           SbgImageUnderWindows() 当成"在 \Windows 树里的系统程序"，从而拿到
+           "年轻进程 60 秒可写"的窗口。两张名单必须同源，改一处就得改另一处。 */
+        L"\\WINDOWS\\DEBUG",
+        L"\\WINDOWS\\CSC",
+        L"\\WINDOWS\\REGISTRATION",
+        L"\\WINDOWS\\ASSEMBLY",
+        L"\\WINDOWS\\MICROSOFT.NET",
+        L"\\WINDOWS\\INF\\SETUPAPI",
+        L"\\WINDOWS\\INF\\WMIAPRPL",
+        L"\\WINDOWS\\INSTALLER",
+        L"\\WINDOWS\\PANTHER",
+        L"\\WINDOWS\\SYSTEM32\\SPP",
+        L"\\WINDOWS\\SYSTEM32\\WDI",
+        L"\\WINDOWS\\SYSTEM32\\SPOOL",
+        L"\\WINDOWS\\SYSTEM32\\SRU",
+        L"\\WINDOWS\\SYSTEM32\\LOGFILES",
+        L"\\WINDOWS\\SYSTEM32\\DRIVERSTORE\\TEMP",
+        L"\\WINDOWS\\SYSTEM32\\WER",
+        L"\\WINDOWS\\SYSTEM32\\MIGWIZ",
+        L"\\WINDOWS\\SYSTEM32\\SMI",
+        L"\\WINDOWS\\SYSWOW64\\LOGFILES"
     };
     PUNICODE_STRING img = NULL;
     BOOLEAN hit = FALSE;
@@ -2618,7 +3029,8 @@ static FLT_PREOP_CALLBACK_STATUS SbgPendRequest(_In_ PFLT_CALLBACK_DATA Data,
 }
 
 /* 审计模式：只记录 */
-static VOID SbgAuditEvent(_In_ PFLT_CALLBACK_DATA Data, _In_ PSBG_INFO Info, _In_ ULONG Operation, _In_ ULONG Extra)
+static VOID SbgAuditEventEx(_In_ PFLT_CALLBACK_DATA Data, _In_ PSBG_INFO Info, _In_ ULONG Operation,
+                            _In_ ULONG Extra, _In_opt_ PCWSTR AltPath, _In_ ULONG Flags)
 {
     SBG_EVENT ev;
     LARGE_INTEGER t;
@@ -2635,9 +3047,17 @@ static VOID SbgAuditEvent(_In_ PFLT_CALLBACK_DATA Data, _In_ PSBG_INFO Info, _In
     if (Data->Iopb->MajorFunction == IRP_MJ_CREATE && Data->Iopb->Parameters.Create.SecurityContext) {
         ev.DesiredAccess = Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess;
     }
-    RtlStringCchCopyW(ev.Path, SBG_MAX_PATH, Info->Rel);
+    /* v2.82k：AltPath 非空时用它替代源路径（Flags 里会有 SBG_EVF_DST 说明这一点），
+       服务侧据此把日志写成"目标 xxx"，不再让人误以为拦的是源文件。 */
+    RtlStringCchCopyW(ev.Path, SBG_MAX_PATH, AltPath ? AltPath : Info->Rel);
+    ev.Flags = Flags;
     RtlStringCchCopyW(ev.ProcessPath, SBG_MAX_PROC_PATH, Info->Image);
     SbgPushEvent(&ev);
+}
+
+static VOID SbgAuditEvent(_In_ PFLT_CALLBACK_DATA Data, _In_ PSBG_INFO Info, _In_ ULONG Operation, _In_ ULONG Extra)
+{
+    SbgAuditEventEx(Data, Info, Operation, Extra, NULL, 0);
 }
 
 /*============================== 前置回调 ==================================*/
@@ -2825,7 +3245,30 @@ static ULONG SbgBootVolGate(_In_ PFLT_CALLBACK_DATA Data, _In_ PCFLT_RELATED_OBJ
         RtlZeroMemory(&ti, sizeof(ti));
         ti.Pid = pid;
         ti.Tid = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
+        /* v2.82k：原来只写 `\<引导分区>`，日志里看不出碰的是 BCD 还是别的文件，
+           于是"每次开机都有几条拒在引导分区"这件事只能靠猜（本轮就被 WaaSMedic
+           写 BCD 和 SysMain 扫 ESP 混在一起）。这里尽力补上卷内相对名；
+           取不到名字才退回原来的标记，绝不影响拒绝本身。 */
         RtlStringCchCopyW(ti.Rel, SBG_MAX_PATH, L"\\<引导分区>");
+        if (KeGetCurrentIrql() <= APC_LEVEL) {
+            PFLT_FILE_NAME_INFORMATION bni = NULL;
+            NTSTATUS bst = FltGetFileNameInformation(Data,
+                            FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &bni);
+            if (NT_SUCCESS(bst) && bni) {
+                PWSTR brel = NULL;
+                USHORT brl = 0;
+                SbgRelativePath(&bni->Name, &brel, &brl);
+                /* v2.82k 实测修正（2831 首装，ESP 写测试）：SbgRelativePath 的
+                   RelLen 是**字符数**（内部 SbgVolRel 的 N 已是 Length/sizeof(WCHAR)）。
+                   先前按字节再除 2，`\SBGTEST.TXT` 只剩 `\SBGTE` 进日志。
+                   这里不再做任何单位换算，直接按字符数拼接。 */
+                if (brel && brl > 0)
+                    (void)RtlStringCchCatNW(ti.Rel, SBG_MAX_PATH, brel, brl);
+                FltReleaseFileNameInformation(bni);
+            } else {
+                if (SbgBootTraceQuota()) SbgTrace("BVNM", (ULONG)bst, 0);
+            }
+        }
         proc = FltGetRequestorProcess(Data);
         base = proc ? PsGetProcessImageFileName(proc) : NULL;
         if (base) {
@@ -3185,6 +3628,15 @@ static FLT_PREOP_CALLBACK_STATUS SbgPreSetInfoImpl(PFLT_CALLBACK_DATA Data,
     ULONG cls, op;
     BOOLEAN destHit = FALSE;
     BOOLEAN destExempt = FALSE;
+    BOOLEAN destUnknown = FALSE;     /* v2.82（G3）：目的地解析失败的第三态 */
+    /* v2.82d（N12）：目的地确实被判明（有卷内相对名）。
+       v2.82e 修正：必须默认 TRUE。删除/截断/改属性这些类走不到
+       SbgDestProtected 的解析段（它一开头就按 class 返回 FALSE、不碰出参），
+       若默认 FALSE，判据 !destHit && !destKnown 对所有非改名请求恒成立，
+       于是每一条用户区删除都被当成"目的地判不出来"在密封态拒掉 ——
+       实测在测试机上演成删除/截断风暴（Doubao 的 IndexedDB、Edge 的 *-journal、
+       安装程序自己的临时文件全被拒，安装直接失败）。 */
+    BOOLEAN destKnown = TRUE;
     FLT_PREOP_CALLBACK_STATUS ret;
 
     UNREFERENCED_PARAMETER(CompletionContext);
@@ -3233,9 +3685,92 @@ static FLT_PREOP_CALLBACK_STATUS SbgPreSetInfoImpl(PFLT_CALLBACK_DATA Data,
     info = (PSBG_INFO)ExAllocatePoolWithTag(NonPagedPool, sizeof(SBG_INFO), SBG_POOL_TAG);
     if (!info) return FLT_PREOP_SUCCESS_NO_CALLBACK;
     SbgCollectInfo(Data, info);
+    if (op == SBG_OP_RENAME) SbgTrace("SIRN", (ULONG)cls, info->Pid);   /* v2.82f 调试 */
 
     /* 改名/硬链接：老路径在用户目录、新名字在系统目录，只按老路径判会整条漏过 */
-    destHit = SbgDestProtected(Data, FltObjects, cls, &destExempt);
+    destHit = SbgDestProtected(Data, FltObjects, cls, &destExempt, &destUnknown, &destKnown);
+
+    /* v2.82（G3）：目的地"解析不出来"不等于"目的地不受保护"。
+       旧口径下所有解析失败都回 FALSE，调用点随即按"目的地没问题"继续，
+       一条残缺/畸形 FileRenameInformation 就能把这道闸整个短路。
+       现在：密封态 + 可信表已就绪 → 直接按只读介质拒；
+       其它模式保持原判定（排队或按身份判），但下面所有"跳过"分支都要求
+       destUnknown == FALSE，不给它换来一次放行。
+
+       v2.82a（重启后实测，必须收窄）：上面这条一律 fail-closed 会让整个系统的
+       每一次正常改名都变成"可疑"。VM 2026-12-29 06:47 重启后，msedge.exe 在
+       自己的用户目录里做 LevelDB/缓存改名（CURRENT、LOG.old 一族），
+       FltGetDestinationFileNameInformation 对这类改名普遍返回失败，
+       结果 6 分钟里"密封秒拒"涨到 34584（实测 30 秒 2832 次，约 94 次/秒），
+       浏览器存储被反复打断。要守的是"把内容弄进 \Windows 的那一次改名"，
+       不是系统里所有改名。所以：
+         · 源路径受保护                       → 维持拒（改名/移走系统文件，零放松）
+         · 源不受保护 + 目的地名字里认出保护区 → 拒（文本层判定，见
+           SbgDestAbsoluteNameProtected，只认绝对路径名）
+         · 其余（源、目的地都在用户区）        → 放行，打 DESUNK_PASS 记账，
+           不再让一次解析失败把用户数据区变成禁区。
+       残余风险（v2.82b 已收口，见下）：源在用户区、目的地在保护区、且
+       DestinationFileNameInformation 解析失败、名字又是相对形式时，这一层看不出来。
+
+       v2.82b（N12）：上面那条残余风险被实测打穿了 —— 跨目录改名正是"相对目的名 +
+       RootDirectory 句柄"这种形态，Move-Item / cmd move 一次就把用户区文件搬进了
+       System32。现在补一条独立解析 SbgDestViaRootHandle（由 RootDirectory 句柄取
+       目的父目录名再拼 FileName），所以三段判据变成：
+         · 源路径受保护                                     → 拒（零放松）
+         · 目的父目录句柄解析成功 + 拼接后的全路径受保护/在引导区 → 拒
+         · 目的父目录解析成功 + 不在保护区（含豁免区）        → 放行，打 DESUNK_PASS
+         · 绝对名且文本层认出保护区                           → 拒
+         · 解析彻底失败（句柄无效、非文件对象、跨卷等）       → 密封态拒（fail-closed，
+           打 DESUNK_UNK 记账）。v2.82a 当初 fail-closed 引发误拒的根因是
+           "用户目录内部改名也解析失败"，那类改名现在由 RootDirectory 这条路
+           解析得出来，不会再掉进这里。 */
+    if (!destHit && !destKnown) {
+        BOOLEAN srcProt = FALSE;
+        BOOLEAN destNameProt = FALSE;
+        BOOLEAN destNameDecided = FALSE;
+        BOOLEAN rootHit = FALSE;
+        BOOLEAN rootResolved = FALSE;
+        SbgTrace("DESUNK", (ULONG)info->RelLen, info->Pid);
+        SbgTrace("N12IN", (ULONG)cls, info->Pid);   /* v2.82e 调试 */
+        if (info->Rel && info->RelLen && SbgIsProtected(info->Rel, info->RelLen))
+            srcProt = TRUE;
+        if (!srcProt) {
+            rootHit = SbgDestViaRootHandle(Data, FltObjects, cls, &rootResolved);
+            if (!rootResolved) {
+                destNameProt = SbgDestAbsoluteNameProtected(Data, cls, &destNameDecided);
+                /* v2.82h：绝对名的文本层结论是双向可信的 —— 没扫到受保护前缀，
+                   就说明目的地确实不在保护区，别再按"判不出来"fail-closed。 */
+                if (destNameDecided) destKnown = TRUE;
+            }
+        }
+        if ((srcProt || rootHit || destNameProt) &&
+            InterlockedCompareExchange(&gMode, 0, 0) == SBG_MODE_SEALED &&
+            InterlockedCompareExchange(&gSealedReady, 0, 0) != 0) {
+            SbgSealedDenyNow(Data, info, op, 0x44554E4Bu /* 'UNK' */);
+            ExFreePoolWithTag(info, SBG_POOL_TAG);
+            return FLT_PREOP_COMPLETE;
+        }
+        if (!srcProt && !rootHit && !destNameProt) {
+            if (!rootResolved && !destNameDecided) {
+                /* v2.82b（N12）：目的地真的判不出来（句柄无效/非文件对象/跨卷等）。
+                   密封态按只读介质拒，绝不给"判不出来"换一次放行。 */
+                SbgTrace("DESUNK_UNK", (ULONG)info->RelLen, info->Pid);
+                if (InterlockedCompareExchange(&gMode, 0, 0) == SBG_MODE_SEALED &&
+                    InterlockedCompareExchange(&gSealedReady, 0, 0) != 0) {
+                    SbgSealedDenyNow(Data, info, op, 0x554E4B32u /* 'UN2' */);
+                    ExFreePoolWithTag(info, SBG_POOL_TAG);
+                    return FLT_PREOP_COMPLETE;
+                }
+            }
+            /* 源和目的地都在用户区：不再按"目的地未知"拒，只留痕。
+               这里必须把 destUnknown 清回去：下面"Skippable 跳过"那条快路径
+               要求 destUnknown == FALSE，否则这一条会掉进 SbgSealedVerdict，
+               而那个函数默认"调用方已经确认路径受保护"，会把用户目录里
+               未签名进程的正常改名也一起拒掉——正是本轮要消掉的那类误拒。 */
+            SbgTrace("DESUNK_PASS", (ULONG)info->RelLen, info->Pid);
+            destUnknown = FALSE;
+        }
+    }
 
     /* v2.59（E110）：反向硬链接逃逸。
        实测：fsutil hardlink create C:\SbgData\hl.txt C:\Windows\System32\drivers\etc\hosts
@@ -3288,7 +3823,13 @@ static FLT_PREOP_CALLBACK_STATUS SbgPreSetInfoImpl(PFLT_CALLBACK_DATA Data,
         }
         if (sealOn && !guardLink && destHit && !SbgRelUnderWinDir(info->Rel, info->RelLen)) {
             SbgTrace("HARDL", 0x504C4E54u /* 'PLNT' */, info->Pid);
-            SbgSealedDenyNow(Data, info, SBG_OP_RENAME, 0x504C4E54u /* 'PLNT' */);
+            {   /* v2.82k：同上，这类拒的是目的地，日志要看出目标 */
+                WCHAR dstLog[SBG_MAX_PATH];
+                if (SbgDestLogPath(Data, FltObjects, cls, dstLog, SBG_MAX_PATH))
+                    SbgSealedDenyNowEx(Data, info, SBG_OP_RENAME, 0x504C4E54u /* 'PLNT' */, dstLog, SBG_EVF_DST);
+                else
+                    SbgSealedDenyNow(Data, info, SBG_OP_RENAME, 0x504C4E54u /* 'PLNT' */);
+            }
             ExFreePoolWithTag(info, SBG_POOL_TAG);
             return FLT_PREOP_COMPLETE;
         }
@@ -3307,7 +3848,7 @@ static FLT_PREOP_CALLBACK_STATUS SbgPreSetInfoImpl(PFLT_CALLBACK_DATA Data,
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
-    if (!destHit && SbgInfoSkippable(Data, info)) {
+    if (!destHit && !destUnknown && SbgInfoSkippable(Data, info)) {
         ExFreePoolWithTag(info, SBG_POOL_TAG);
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
@@ -3324,6 +3865,48 @@ static FLT_PREOP_CALLBACK_STATUS SbgPreSetInfoImpl(PFLT_CALLBACK_DATA Data,
             ExFreePoolWithTag(info, SBG_POOL_TAG);
             return FLT_PREOP_SUCCESS_NO_CALLBACK;
         }
+        /* v2.82j（实测 2829，测试机 08:01:33）：本产品自己的 SbgCli.exe / SbgAct.exe
+           装在 \Program Files\SbgBaselineGuard\ 下，但 whitelist.txt 默认只有
+           SbgPanel.exe / SbgService.exe 两条，于是 CLI 的
+           `sbgconfig.ini.tmp → sbgconfig.ini` 被这条 destHit 快路径判 DST1 拒掉，
+           `SbgCli mode maint` 当场报"写入 openwin.txt 失败，原文件未改" ——
+           临时解锁窗口在密封态根本开不起来（用户唯一能自救的入口被自己封了）。
+           这里按"映像真身就在产品目录"（SbgSelfImage）放行：想伪造就得先能往
+           那个目录写文件，而那一步本身就被这条闸挡着，不构成开口。 */
+        if (SbgSelfImage(FltGetRequestorProcess(Data))) {
+            ExFreePoolWithTag(info, SBG_POOL_TAG);
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        }
+
+        /* v2.82g（N12 第三刀；实测定位点）：destHit 之后的裁决链整条都是按
+           **源路径**（info->Rel）判的。把用户区文件改名进 System32 时源在用户区，
+           SbgSealedVerdict 只看源 → 回 ALLOW，前面算出来的"目的地受保护"被整体丢掉。
+           测试机证据（构建戳 2827）：Move-Item → 成功，drv_trace 里
+           `DEND 3`（hit=1 + destKnown=1）却没有任何 DENY。
+           语义上"目的地受保护"等同于"往只读介质里写"：密封态直接拒；
+           审计态记账放行；其余（审批/维护）排队让用户决定。
+           这里不放宽任何一条：后面 SbgSealedVerdict 想给的可信放行，上面两个
+           allow 判定已经覆盖。 */
+        if (InterlockedCompareExchange(&gMode, 0, 0) == SBG_MODE_AUDIT) {
+            SbgAuditEvent(Data, info, op, cls);
+            ExFreePoolWithTag(info, SBG_POOL_TAG);
+            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        }
+        if (InterlockedCompareExchange(&gMode, 0, 0) == SBG_MODE_SEALED &&
+            InterlockedCompareExchange(&gSealedReady, 0, 0) != 0) {
+            /* v2.82k：把目的地一起写进拒绝日志。密封态这里拒的是"目的地受保护"，
+               不是源文件受保护；只写源路径会让人误以为拦错了对象。 */
+            WCHAR dstLog[SBG_MAX_PATH];
+            if (SbgDestLogPath(Data, FltObjects, cls, dstLog, SBG_MAX_PATH))
+                SbgSealedDenyNowEx(Data, info, op, 0x44535431u /* 'DST1' */, dstLog, SBG_EVF_DST);
+            else
+                SbgSealedDenyNow(Data, info, op, 0x44535431u /* 'DST1' */);
+            ExFreePoolWithTag(info, SBG_POOL_TAG);
+            return FLT_PREOP_COMPLETE;
+        }
+        ret = SbgPendRequest(Data, FltObjects, op, info, Pended);
+        ExFreePoolWithTag(info, SBG_POOL_TAG);
+        return ret;
     }
     if (InterlockedCompareExchange(&gMode, 0, 0) == SBG_MODE_AUDIT) {
         SbgAuditEvent(Data, info, op, cls);
@@ -3784,7 +4367,15 @@ static NTSTATUS SbgCtlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
                 InterlockedExchange(&gTimeoutSeconds, (LONG)c->TimeoutSeconds);
             if (c->ClearPaths) {
                 ULONG i;
+                KIRQL k;
+                /* v2.82（G8）：配置写者串行化。原来清表与 ADD_PATH 之间没有任何
+                   锁，两个并发的 SET_CONFIG / ADD_PATH 可能同时挑中同一个空槽，
+                   一个把另一个刚写进去的路径覆盖掉，另一条路径凭空消失。 */
+                KeAcquireSpinLock(&gCfgLock, &k);
                 for (i = 0; i < SBG_MAX_PATHS; i++) gProtect[i].Used = FALSE;
+                /* v2.82（G6）：重定向放行表跟着一起清，等下一次推送重建 */
+                for (i = 0; i < (ULONG)SBG_MAX_REDIRECT; i++) gRedirOk[i].Used = FALSE;
+                KeReleaseSpinLock(&gCfgLock, k);
             }
             break;
         }
@@ -3815,6 +4406,8 @@ static NTSTATUS SbgCtlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
             if (p->Kind == 0) {
                 BOOLEAN placed = FALSE;
+                KIRQL k;
+                KeAcquireSpinLock(&gCfgLock, &k);
                 for (i = 0; i < SBG_MAX_PATHS; i++) {
                     if (gProtect[i].Used) continue;
                     /* v2.50（审计第 7 条）：先填内容，最后才发布 Used。
@@ -3828,6 +4421,26 @@ static NTSTATUS SbgCtlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
                     placed = TRUE;
                     break;
                 }
+                if (!placed) st = STATUS_BUFFER_OVERFLOW;
+                KeReleaseSpinLock(&gCfgLock, k);
+            } else if (p->Kind == 4) {
+                /* v2.82（G6）：Kind=4 = 「已重定向前缀」。服务只在**核过联接
+                   目标确实落在 cacheroot 下**之后才下发，语义见 gRedirOk 注释。
+                   同样先填内容、后发布 Used。 */
+                BOOLEAN placed = FALSE;
+                KIRQL k;
+                KeAcquireSpinLock(&gCfgLock, &k);
+                for (i = 0; i < (ULONG)SBG_MAX_REDIRECT; i++) {
+                    if (gRedirOk[i].Used) continue;
+                    gRedirOk[i].Length = (USHORT)len;
+                    RtlCopyMemory(gRedirOk[i].Text, tmp, (SIZE_T)len * sizeof(WCHAR));
+                    gRedirOk[i].Text[len] = L'\0';
+                    KeMemoryBarrier();
+                    gRedirOk[i].Used = TRUE;
+                    placed = TRUE;
+                    break;
+                }
+                KeReleaseSpinLock(&gCfgLock, k);
                 if (!placed) st = STATUS_BUFFER_OVERFLOW;
             } else if (p->Kind == 1 || p->Kind == 2) {
                 /* v2.67（E120）：驱动层“改名重定向”已整块摘除（服务从未下发过这类规则，
@@ -3863,7 +4476,14 @@ static NTSTATUS SbgCtlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             } else {
                 LONG n = gImageWhitelistCount;
                 if (n >= 0 && n < (LONG)SBG_MAX_WHITELIST) {
-                    RtlStringCchCopyW(gImageWhitelist[n], SBG_MAX_PROC_PATH, w->ImageName);
+                    /* v2.82（G8）：原来不看返回值。超长名会被**静默截断**成一个
+                       完全不同、且可能正好是某个真实映像的前缀，等于凭一个坏输入
+                       往白名单里塞了一项来路不明的放行条目。超长直接拒收。 */
+                    if (!NT_SUCCESS(RtlStringCchCopyW(gImageWhitelist[n], SBG_MAX_PROC_PATH, w->ImageName))) {
+                        KeReleaseSpinLock(&gWlLock, irql);
+                        st = STATUS_INVALID_PARAMETER;
+                        break;
+                    }
                     InterlockedIncrement(&gImageWhitelistCount);
                 }
             }
@@ -3871,13 +4491,23 @@ static NTSTATUS SbgCtlDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
             break;
         }
 
-        case IOCTL_SBG_CLEAR_WHITELIST:
+        case IOCTL_SBG_CLEAR_WHITELIST: {
+            KIRQL irql;
+            /* v2.82（G8）：这条通道原来完全没拿 gWlLock，直接归零计数再
+               RtlZeroMemory 短名表。与 ADD_WHITELIST 并发时会出现两种坏结果：
+               ①清表把刚写进去的短名抹掉，留下"计数=1、名字为空"的条目
+                 （空名在后来的口径里等于"不过滤"，直接把白名单变成全放行）；
+               ②清完之后 ADD 又把计数顶回 >0，但槽位内容是上一代的残留。
+               清表必须与填表互斥。 */
+            KeAcquireSpinLock(&gWlLock, &irql);
             InterlockedExchange(&gImageWhitelistCount, 0);
             InterlockedExchange(&gSessionPidCount, 0);
             /* v2.70（D01）：清表时必须把短名一起清掉，否则下次从 0 号开始复用
                槽位，会把上一个进程的短名套给新进程 */
             RtlZeroMemory(gSessionPidName, sizeof(gSessionPidName));
+            KeReleaseSpinLock(&gWlLock, irql);
             break;
+        }
 
         case IOCTL_SBG_DENY_ALL: {
             PSBG_PENDING snap[SBG_SNAP_MAX];
@@ -4367,6 +4997,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     KeInitializeSpinLock(&gInstLock);
     KeInitializeSpinLock(&gFaultLock);
     KeInitializeSpinLock(&gWlLock);          /* v2.51（E35）：白名单写者串行化 */
+    KeInitializeSpinLock(&gCfgLock);         /* v2.82（G8）：配置表写者串行化 */
     ExInitializeResourceLite(&gTraceRes);
     KeInitializeEvent(&gScanStop, NotificationEvent, FALSE);
     RtlZeroMemory(gInstances, sizeof(gInstances));
@@ -4381,7 +5012,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
                               FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN,
                               FALSE, &SDDL_DEVOBJ_SYS_ALL_ADM_ALL,
                               NULL, &dev);
-    if (!NT_SUCCESS(st)) return st;
+    if (!NT_SUCCESS(st)) { ExDeleteResourceLite(&gTraceRes); return st; }
 
     RtlInitUnicodeString(&dosName, SBG_CTL_DOS_NAME);
     st = IoCreateSymbolicLink(&dosName, &devName);
@@ -4455,5 +5086,9 @@ fail:
     IoDeleteSymbolicLink(&dosName);
     IoDeleteDevice(dev);
     gCtlDevice = NULL;
+    /* v2.82（G8）：失败分支原来只清设备，gTraceRes 这个 ERESOURCE 一直没释放。
+       加载失败→卸载→再加载的循环里每次泄漏一个资源对象，长期会把
+       分页池碎片化；SbgUnload 里本来就有对应的释放，这里补齐。 */
+    ExDeleteResourceLite(&gTraceRes);
     return st;
 }

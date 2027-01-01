@@ -392,6 +392,42 @@ if (Test-Path -LiteralPath $dataRoot -PathType Container) {
     }
 }
 
+# ---------- 6.6 通知与协议注册（v2.82 新增） ----------
+# v2.82（Gemini P2-12 落地）：sbgctl 协议改写到 HKLM\Software\Classes，AUMID 与
+# 开始菜单快捷方式仍在用户配置单元/用户目录。这三样以前没人清，卸载后留在系统里：
+# 协议让 sbgctl: 链接继续指向已经不存在的 SbgAct.exe，AUMID 与快捷方式让"应用和
+# 功能"里已经没有的程序还挂在开始菜单上。一并清掉（都是 best-effort，清不掉不阻断）。
+# HKCU\...\sbgctl 是旧版（≤v2.81）写进去的影子项，HKCU 优先于 HKLM，必须删。
+Say '[5.5/7] 清理通知与协议注册'
+$protoKeys = @(
+    'HKLM:\Software\Classes\sbgctl',
+    'HKCU:\Software\Classes\sbgctl',
+    'HKCU:\Software\Classes\AppUserModelId\SbgBaselineGuard.Tray'
+)
+foreach ($pk in $protoKeys) {
+    if (Test-Path -LiteralPath $pk) {
+        Remove-Item -LiteralPath $pk -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $pk) { Say "    [警告] $pk 没删掉" } else { Say "    已删除 $pk" }
+    }
+}
+$lnkName = '系统基线保护器.lnk'
+$lnkDirs = @("$env:ProgramData\Microsoft\Windows\Start Menu\Programs")
+$userRoot = 'C:\Users'
+if (Test-Path -LiteralPath $userRoot -PathType Container) {
+    foreach ($u in (Get-ChildItem -LiteralPath $userRoot -Directory -ErrorAction SilentlyContinue)) {
+        $lnkDirs += (Join-Path $u.FullName "AppData\Roaming\Microsoft\Windows\Start Menu\Programs")
+    }
+}
+$lnkHit = 0
+foreach ($d in $lnkDirs) {
+    $l = Join-Path $d $lnkName
+    if (Test-Path -LiteralPath $l) {
+        Remove-Item -LiteralPath $l -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path -LiteralPath $l)) { $lnkHit++ }
+    }
+}
+if ($lnkHit -gt 0) { Say "    已删除 $lnkHit 个开始菜单快捷方式" } else { Say '    没有残留的开始菜单快捷方式' }
+
 # ---------- 7. 验收 ----------
 Say '[6/6] 验收'
 $ok = $true
@@ -402,6 +438,7 @@ if (Test-Path -LiteralPath $drvFile) { Say '    [X] 驱动文件还在'; $ok = $
 $leftTask = @('SbgTray', 'SbgBootGuard', 'SbgBootEvidence', 'SbgTreeVerify', 'SbgTreeQuick', 'SbgTreeFull', 'SbgBreaker') | Where-Object { Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue }
 if ($leftTask) { Say ('    [X] 计划任务还在：' + ($leftTask -join ',')); $ok = $false } else { Say '    [OK] 计划任务已清空' }
 if (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\SbgBaselineGuard') { Say '    [X] 事件日志源还在'; $ok = $false } else { Say '    [OK] 事件日志源已注销' }
+if (Test-Path -LiteralPath 'HKLM:\Software\Classes\sbgctl') { Say '    [X] sbgctl 协议注册还在'; $ok = $false } else { Say '    [OK] sbgctl 协议注册已清' }
 # v2.80a（D9）：补一项"目录联接已全部还原"。以前没有这一项，redirect.ps1 崩了也报"干净"。
 $residual2 = @(Get-SbgResidualLinks)
 if ($residual2.Count -gt 0) {

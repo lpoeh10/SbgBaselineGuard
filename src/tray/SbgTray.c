@@ -252,7 +252,15 @@ static void PollBlocks(void)
     head = (LONG)gBus->HistHead;
     if (head <= 0) return;
     if (gBus->Magic != SBG_BUS_MAGIC || gBus->Version != SBG_BUS_VERSION) return;
-    if (gHistSeen == 0) { gHistSeen = head; return; }   /* 首次只对齐，不重放 */
+    /* v2.91（N11）：原来首次只对齐游标（gHistSeen = head; return），于是"托盘重启
+       之前刚刚发生的拦截"整段被吞——部署换文件、Explorer 崩溃后重挂、开机后头几秒
+       里发生的拦截，用户一条通知都收不到，看起来就是"通知坏了"。
+       现在对齐时回退两条：补弹最近 2 条拦截，游标仍然单调前进，不会把陈年旧账
+       全翻出来；补弹同样受下面 12 秒最小间隔 / 3 分钟同进程 / 5 分钟同文件去重约束。 */
+    if (gHistSeen == 0) {
+        gHistSeen = (head > 2) ? head - 2 : 0;
+        if (gHistSeen == head) return;
+    }
     if (head <= gHistSeen) { gHistSeen = head; return; }
 
     /* v2.74（T08）：改成"从旧到新"串行处理。旧实现从 head 倒着扫（新的先弹），
@@ -734,6 +742,50 @@ static void OpenData(void)
 }
 
 static void TrayLog(const wchar_t* fmt, ...);   /* E84：前置声明（WM_TIMER 里补挂时要写日志） */
+
+/* v2.82（G5）：这条通道的发送方必须是我们安装目录里的 SbgAct.exe。
+   历史问题：接收端只校验 dwData == 0x53424741（公开、可照抄的固定值），
+   于是同会话里任意低权限进程都能自己发一条 sbgctl:allow/<id>，让提权托盘
+   直接调 DecideSlotById -> 静默批准，不需要用户在场、不需要 UAC；
+   再叠加当时总线 DACL 给 Authenticated Users 的读权限（能读到待批 Id），
+   就形成一条完整的"自批提权"链。
+   校验步骤（从窗口句柄反查，不相信消息里带的内容）：
+     1) wParam 必须是真实窗口句柄；
+     2) 从它取 PID，会话号必须与本托盘一致（禁止跨会话注入）；
+     3) 该 PID 的映像完整路径必须等于 <本程序目录>\SbgAct.exe（忽略大小写）。
+   本程序目录在 Program Files 下，普通用户改不了那里的文件，
+   因此"路径对上"等价于"这个二进制就是我们签发的那个"，伪造不出来。
+   任何一步失败都只记日志、返回 FALSE，托盘不替任何人做决定。 */
+static BOOL TraySenderIsAct(WPARAM wp)
+{
+    HWND from = (HWND)wp;
+    DWORD pid = 0, sid = 0, mysid = 0, n;
+    HANDLE hp;
+    wchar_t img[MAX_PATH * 2], self[MAX_PATH * 2], want[MAX_PATH * 2];
+    wchar_t* slash;
+
+    if (!from || !IsWindow(from)) return FALSE;
+    GetWindowThreadProcessId(from, &pid);
+    if (!pid) return FALSE;
+
+    ProcessIdToSessionId(pid, &sid);
+    ProcessIdToSessionId(GetCurrentProcessId(), &mysid);
+    if (sid != mysid) return FALSE;
+
+    hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hp) return FALSE;
+    n = (DWORD)ARRAYSIZE(img);
+    if (!QueryFullProcessImageNameW(hp, 0, img, &n)) { CloseHandle(hp); return FALSE; }
+    CloseHandle(hp);
+
+    if (!GetModuleFileNameW(NULL, self, (DWORD)ARRAYSIZE(self))) return FALSE;
+    slash = wcsrchr(self, L'\\');
+    if (!slash) return FALSE;
+    *slash = 0;
+    _snwprintf_s(want, ARRAYSIZE(want), _TRUNCATE, L"%s\\SbgAct.exe", self);
+    return _wcsicmp(img, want) == 0;
+}
+
 static LRESULT CALLBACK TrayProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     /* v2.70（T05）：Explorer 重启会广播 TaskbarCreated。
@@ -797,8 +849,15 @@ static LRESULT CALLBACK TrayProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
            之类原样送进来；本窗口已用 ChangeWindowMessageFilterEx 放行 WM_COPYDATA，
            否则跨完整性级别会被 UIPI 直接丢掉。 */
         PCOPYDATASTRUCT cds = (PCOPYDATASTRUCT)lp;
-        if (cds && cds->dwData == 0x53424741u && cds->lpData &&
-            cds->cbData >= sizeof(wchar_t) && cds->cbData <= (260 * sizeof(wchar_t))) {
+        if (!cds || cds->dwData != 0x53424741u || !cds->lpData) return FALSE;
+        if (!TraySenderIsAct(wp)) {
+            /* v2.82（G5）：来历不明的激活一律拒绝，并留痕。这条日志是
+               "有人试图让托盘替他点允许"的唯一痕迹，低频但极有价值。 */
+            TrayLog(L"拒绝来历不明的激活消息（hwnd=%p，只认安装目录内的 SbgAct.exe）",
+                    (void*)(ULONG_PTR)wp);
+            return FALSE;
+        }
+        if (cds->cbData >= sizeof(wchar_t) && cds->cbData <= (260 * sizeof(wchar_t))) {
             wchar_t uri[260];
             size_t n = cds->cbData / sizeof(wchar_t);
             if (n > 259) n = 259;
@@ -916,7 +975,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show)
     gNid.uID = IDI_TRAY;
     gNid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     gNid.uCallbackMessage = WM_TRAY;
-    gNid.hIcon = LoadIconW(NULL, IDI_SHIELD);
+    /* v2.0：托盘用主程序同一枚高清盾牌（资源 #1）；资源缺失才退回系统盾牌 */
+    gNid.hIcon = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                   0, 0, LR_DEFAULTSIZE | LR_SHARED);
+    if (!gNid.hIcon) gNid.hIcon = LoadIconW(NULL, IDI_SHIELD);
     wcscpy_s(gNid.szTip, ARRAYSIZE(gNid.szTip), L"系统基线保护器");
     {
         int i;

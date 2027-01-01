@@ -1,4 +1,4 @@
-﻿/*============================================================================
+/*============================================================================
   SbgIoctl.h  -  系统基线保护器 内核/用户态共享接口定义
 
   把这个文件同时喂给驱动 (km) 和用户态 (um)。里面只用 C 基础类型，
@@ -20,7 +20,7 @@ extern "C" {
 #define SBG_MAX_PATH            520     /* 与 NT 最大路径长度一致 */
 #define SBG_MAX_PROC_PATH       260
 #define SBG_MAX_PATHS           24      /* 最多保护前缀条数 */
-#define SBG_MAX_REDIRECT        8
+#define SBG_MAX_REDIRECT        48
 #define SBG_MAX_WHITELIST       32
 #define SBG_MAX_PENDING         512     /* 同时挂起上限，超过直接拒绝，防雪崩 */
 #define SBG_MAX_PUBLISHERS      32
@@ -60,11 +60,17 @@ typedef struct _SBG_EVENT {
     unsigned long       FileInformationClass;  /* SET_INFORMATION 时有效 */
     unsigned long long  TimeStamp;             /* 100ns since 1601 */
     unsigned long       ExpireSeconds;         /* 该请求的超时秒数 */
-    unsigned long       Flags;                 /* bit0=文件已存在 bit1=签名校验过 */
+    unsigned long       Flags;                 /* bit0=文件已存在 bit1=签名校验过 bit2=Path 是"目的地"而非源 */
     wchar_t             Path[SBG_MAX_PATH];
     wchar_t             ProcessPath[SBG_MAX_PROC_PATH];
 } SBG_EVENT, *PSBG_EVENT;
 #pragma pack(pop)
+
+/* v2.82k：SBG_EVENT.Flags 的第 2 位。置上表示 Path 里装的是**目的地**而不是源路径。
+   为什么需要它：改名类拒绝（N12 系列）真正被拒的理由是"目的地落在保护区"，
+   但事件里原来只带源路径，日志就会出现"想改名用户区某个 txt 被拒"这种
+   看着像误拦的记录，取证时看不出到底是谁要往哪写。 */
+#define SBG_EVF_DST 0x4ul
 
 /*--------------------------- 决策请求 -------------------------------------*/
 typedef struct _SBG_DECISION {
@@ -113,7 +119,7 @@ typedef struct _SBG_STATS {
 
 /* v2.80 构建戳。每次驱动有实质改动就递增这个数（格式：年年内两位 + 序号，如 2801）。
    只在驱动里编译进去，不参与任何判定逻辑，纯粹用来回答"现在跑的是不是最新那份 .sys"。 */
-#define SBG_BUILD_STAMP        2812ul
+#define SBG_BUILD_STAMP 2833ul
 
 /* v2.74l：驱动侧对 GET_STATS 的最小输出长度（Mode … Reserved 共 14 个字段）。
    以前要求 cbOut >= sizeof(SBG_STATS)，只要 CLI 与驱动差一个字段就整块统计拿不到；

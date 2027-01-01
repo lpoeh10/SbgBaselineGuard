@@ -296,9 +296,14 @@ if (-not $SkipDriver) {
     sc.exe create SbgFilter type= filesys start= $startMode error= normal `
         binPath= "\SystemRoot\System32\drivers\SbgFilter.sys" `
         group= "FSFilter Activity Monitor" depend= FltMgr DisplayName= "System Baseline Guard Minifilter" | Out-Null
+    # v2.82（G15）：注册/配置失败原来被 Out-Null 吞掉，安装脚本照样打印"完成"。
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host ("  [警告] sc.exe create SbgFilter 返回 {0}（可能已存在，继续）" -f $LASTEXITCODE) -ForegroundColor Yellow
+    }
     if (-not $DemandStart) {
         # 和后台服务一起开机自启：驱动在系统启动阶段加载，不等谁去拉
         sc.exe config SbgFilter start= system | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Host ("  [警告] sc.exe config SbgFilter start= system 返回 {0}" -f $LASTEXITCODE) -ForegroundColor Yellow }
     }
 
     $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\SbgFilter\Instances'
@@ -334,13 +339,16 @@ if (-not $SkipDriver) {
 #------------------------------ 后台服务 ----------------------------------
 Write-Host '== 注册后台服务 ==' -ForegroundColor Cyan
 & (Join-Path $dest 'SbgService.exe') --install
+if ($LASTEXITCODE -ne 0) { Write-Host ("  [警告] SbgService --install 返回 {0}" -f $LASTEXITCODE) -ForegroundColor Yellow }
 sc.exe config SbgBaselineGuard depend= SbgFilter | Out-Null
+if ($LASTEXITCODE -ne 0) { Write-Host ("  [警告] 设置服务依赖失败（返回 {0}），开机顺序可能不保证" -f $LASTEXITCODE) -ForegroundColor Yellow }
 # 启动键用 2（SERVICE_AUTO_START，就是"自动"）。
 # 早先为了抢在写入方之前而设成 1（SERVICE_SYSTEM_START）并塞进 Base 加载组，
 # 但 Start=0/1 在文档里是给驱动的语义，Win32 服务靠不靠得住全看 SCM 心情；
 # 而且缓存联接是安装时建好、一直留着的，开机不需要再抢，所以没必要冒这个风险。
 # 驱动那层保持 Start=1（系统加载），防护从开机第 7 秒就在（实测数据）。
 sc.exe config SbgBaselineGuard start= auto | Out-Null
+if ($LASTEXITCODE -ne 0) { Write-Host ("  [警告] sc.exe config start= auto 返回 {0}" -f $LASTEXITCODE) -ForegroundColor Yellow }
 sc.exe config SbgBaselineGuard group= "" | Out-Null
 Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\SbgBaselineGuard' -Name Start -Value 2 -Type DWord
 Remove-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\SbgBaselineGuard' -Name Group -ErrorAction SilentlyContinue
@@ -499,6 +507,19 @@ if (Test-Path -LiteralPath $redir) {
     & $ps1 -NoProfile -ExecutionPolicy Bypass -File $redir
     Write-Host ''
 }
+
+#------------------------------ 基线与封章（v2.0） ------------------------------
+# 以前：封章完全靠服务开机时"没有封章就建一次"。可当 baseline.dat 也一起丢了
+# （安装包本身不带这个运行时文件），那条自愈分支根本走不到，装完就是
+# "有驱动、没基线、没封章"的半残状态：面板一点校验就报错，日志每次开机刷"没有可用基线"。
+# 现在：安装窗口内安装目录是可写的，直接在这里把基线和封章建好；开机只做校验。
+$cliSeal = Join-Path $dest 'SbgCli.exe'
+if (Test-Path -LiteralPath $cliSeal) {
+    Write-Host '建立系统基线与封章：' -ForegroundColor Cyan
+    & $cliSeal baseline save | Out-Host
+    & $cliSeal seal build | Out-Host
+}
+Write-Host ''
 
 #------------------------------ 恢复模式 ------------------------------
 # 安装期为了绕过"被自己的驱动拦"临时切了审计模式，这里必须恢复。

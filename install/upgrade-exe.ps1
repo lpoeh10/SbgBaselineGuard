@@ -52,10 +52,17 @@ if (Test-Path -LiteralPath $cli) {
 }
 
 # ---- 3. 停服务，退出托盘/面板 ----
+# v2.82（G15）：sc.exe / taskkill.exe 的返回码必须看。原来一律接 Out-Null，
+# 停服务失败（例如被安全软件/依赖卡住）时脚本会接着去覆盖正在使用的文件，
+# 结果是"部分文件换了、部分没换"，而且一句提示都没有。
 & sc.exe stop $svcName | Out-Null
+$stopRc = $LASTEXITCODE
+if ($stopRc -ne 0) { Write-Warning ("sc.exe stop {0} 返回 {1}（可能本来就没在运行）" -f $svcName, $stopRc) }
 Start-Sleep -Seconds 3
 foreach ($p in @('SbgTray.exe', 'SbgPanel.exe')) {
     & taskkill.exe /IM $p /F 2>&1 | Out-Null
+    $tkRc = $LASTEXITCODE
+    if ($tkRc -ne 0 -and $tkRc -ne 128) { Write-Warning ("taskkill {0} 返回 {1}" -f $p, $tkRc) }
 }
 
 # ---- 4. 换用户态文件（驱动不在此列）----
@@ -93,6 +100,8 @@ foreach ($n in $files) {
 
 # ---- 5. 起服务 ----
 & sc.exe start $svcName | Out-Null
+$startRc = $LASTEXITCODE
+if ($startRc -ne 0) { Write-Warning ("sc.exe start {0} 返回 {1}" -f $svcName, $startRc) }
 Start-Sleep -Seconds 3
 $st = (Get-Service -Name $svcName -ErrorAction SilentlyContinue).Status
 

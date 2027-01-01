@@ -1,4 +1,4 @@
-﻿/*============================================================================
+/*============================================================================
   SbgService.c  -  系统基线保护器 · 后台管理服务
 
   职责：
@@ -109,6 +109,30 @@ static DWORD             gLastWatch = 0;
 static DWORD             gLastDenyTick = 0;   /* 最近一次发生密封拒绝的时刻，用来临时提快可信表刷新 */
 
 /*---------------------------- 日志 ---------------------------------------*/
+/* v2.82b（实测发现）：日志原先是写在 gDir —— 也就是安装目录
+   C:\Program Files\SbgBaselineGuard 里面。两个问题：
+     ① 安装目录理应是"只读介质"语义，唯一该往里写的是安装/卸载器；
+     ② 现场实测这个文件涨到 893 KB，而它在 {app} 里，卸载时要靠卸载器删，
+        日志被占用时删不掉就留残留。
+   v2.82b 把日志挪到数据根 C:\SbgData\logs（和 SbgTray.log、drv_trace.txt 同一处，
+   都落在不被保护、可写、卸载不碰的数据区）；只有数据根建不出来时才退回安装目录，
+   保证任何环境下都还有日志可看。 */
+static wchar_t gLogDir[MAX_PATH];   /* 空 = 还没决定过 */
+
+static void PickLogDir(void)
+{
+    wchar_t cand[MAX_PATH];
+
+    if (gLogDir[0]) return;
+    CreateDirectoryW(L"C:\\SbgData", NULL);
+    _snwprintf_s(cand, MAX_PATH, _TRUNCATE, L"C:\\SbgData\\logs");
+    if (CreateDirectoryW(cand, NULL) ||
+        GetFileAttributesW(cand) != INVALID_FILE_ATTRIBUTES)
+        wcscpy_s(gLogDir, MAX_PATH, cand);
+    else if (gDir[0])
+        wcscpy_s(gLogDir, MAX_PATH, gDir);
+}
+
 static void LogW(const wchar_t* fmt, ...)
 {
     wchar_t path[MAX_PATH], line[2048], stamp[64];
@@ -117,7 +141,9 @@ static void LogW(const wchar_t* fmt, ...)
     va_list ap;
 
     if (!gDir[0]) return;
-    _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\%s", gDir, LOG_FILE);
+    PickLogDir();
+    if (!gLogDir[0]) return;
+    _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\%s", gLogDir, LOG_FILE);
 
     /* 轮流：超过 4 MB 就把当前日志挪成 .1（只留一份旧的）。原来是无上限追加，
        跑几个月能吃到几百 MB，而且出问题时翻找极慢。 */
@@ -127,7 +153,7 @@ static void LogW(const wchar_t* fmt, ...)
             fa.nFileSizeHigh == 0 && fa.nFileSizeLow > (4u << 20))
         {
             wchar_t old[MAX_PATH];
-            _snwprintf_s(old, MAX_PATH, _TRUNCATE, L"%s\\%s.1", gDir, LOG_FILE);
+            _snwprintf_s(old, MAX_PATH, _TRUNCATE, L"%s\\%s.1", gLogDir, LOG_FILE);
             MoveFileExW(path, old, MOVEFILE_REPLACE_EXISTING);
         }
     }
@@ -348,6 +374,20 @@ static SBG_TRUST_ENTRY gTrustPids[SBG_MAX_TRUSTED_PIDS];
 static SBG_TRUST_ENTRY gTrustSent[SBG_MAX_TRUSTED_PIDS];
 static ULONG    gTrustSentCount = 0;
 static DWORD    gTrustLastPush = 0;         /* 最近一次成功下发（GetTickCount） */
+
+/* v2.9x：面板「可信进程」页的数据来源。服务已经算出每个可信进程的映像名、
+   签名者与判定来源，直接落一份 TSV 给面板读，面板不再重复验签；
+   也不往共享总线里加字段——总线结构一改，旧服务配新面板就会错位读 Stats。 */
+#define TRUST_SNAP_FILE L"trusted-procs.tsv"
+typedef struct _SBG_TRUST_INFO {
+    unsigned long Pid;
+    unsigned char Reason;          /* 0=缓存命中 1=厂商白名单 2=系统维护宿主 3=微软签名 */
+    wchar_t Name[64];
+    wchar_t Signer[96];
+    wchar_t Path[180];
+} SBG_TRUST_INFO;
+static SBG_TRUST_INFO gTrustInfo[SBG_MAX_TRUSTED_PIDS];
+
 static LONGLONG gOpenUntil = 0;             /* 解锁到期时刻（Unix 秒），0 表示未解锁 */
 static ULONG    gEffMode = 0xFFFFFFFF;      /* 已下发给驱动的有效模式 */
 
@@ -689,6 +729,8 @@ typedef struct {
     ULONG Stamp;
     BOOL Trusted;
     BOOL Valid;
+    int Reason;                 /* 判定来源：0 缓存/1 厂商白名单/2 维护宿主/3 微软签名 */
+    wchar_t Signer[96];         /* 签名者显示名，命中缓存时也照样有值 */
 } SBG_PID_CACHE;
 static SBG_PID_CACHE gPidCache[TP_CACHE_SLOTS];
 
@@ -912,6 +954,55 @@ static void ProfReport(void)
 
 
 /* 全量重算可信 PID 并下发；只有集合变化时才发 IOCTL */
+static void TrustInfoSet(ULONG idx, ULONG pid, int reason, const wchar_t* img, const wchar_t* signer)
+{
+    const wchar_t* base;
+
+    if (idx >= SBG_MAX_TRUSTED_PIDS) return;
+    base = img ? wcsrchr(img, L'\\') : NULL;
+    base = base ? base + 1 : (img ? img : L"");
+    ZeroMemory(&gTrustInfo[idx], sizeof(gTrustInfo[idx]));
+    gTrustInfo[idx].Pid = pid;
+    gTrustInfo[idx].Reason = (unsigned char)reason;
+    wcsncpy_s(gTrustInfo[idx].Name, 64, base, _TRUNCATE);
+    if (signer) wcsncpy_s(gTrustInfo[idx].Signer, 96, signer, _TRUNCATE);
+    if (img)    wcsncpy_s(gTrustInfo[idx].Path, 180, img, _TRUNCATE);
+}
+
+/* 只在可信表真的下发成功后写，且 5 秒内不重复落盘（进程抖动很常见）。
+   落到 ProgramData 而不是安装目录：安装目录在 \Program Files 里，密封模式下
+   连服务自己都不保证写得进去；ProgramData\SbgBaselineGuard 不在受保护路径内。 */
+static void WriteTrustSnapshot(ULONG n)
+{
+    FILE* f;
+    wchar_t dir[MAX_PATH];
+    wchar_t path[MAX_PATH];
+    ULONG i;
+    static DWORD lastAt = 0;
+    DWORD now = GetTickCount();
+
+    if (!n) return;
+    if (lastAt && now - lastAt < 5000u) return;
+    lastAt = now;
+
+    dir[0] = 0;
+    if (!GetEnvironmentVariableW(L"ProgramData", dir, MAX_PATH) || !dir[0]) return;
+    wcscat_s(dir, MAX_PATH, L"\\SbgBaselineGuard");
+    CreateDirectoryW(dir, NULL);
+    _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\%s", dir, TRUST_SNAP_FILE);
+    f = _wfopen(path, L"w, ccs=UTF-8");
+    if (!f) return;
+    fwprintf(f, L"# name\treason\tsigner\tpath\n");
+    for (i = 0; i < n; i++) {
+        fwprintf(f, L"%s\t%u\t%s\t%s\n",
+                 gTrustInfo[i].Name[0] ? gTrustInfo[i].Name : L"(unknown)",
+                 (unsigned)gTrustInfo[i].Reason,
+                 gTrustInfo[i].Signer[0] ? gTrustInfo[i].Signer : L"-",
+                 gTrustInfo[i].Path);
+    }
+    fclose(f);
+}
+
 static void RefreshTrusted(BOOL Force)
 {
     ULONG cnt, k;
@@ -941,6 +1032,7 @@ static void RefreshTrusted(BOOL Force)
         SBG_PID_CACHE* c;
         BOOL trusted = FALSE;
         ULONGLONG created = 0;
+        int reason = 3;        /* 3=微软签名（legacy 口径兜底） */
 
         if (n >= SBG_MAX_TRUSTED_PIDS) break;
         if (pid == 0 || pid == 4) continue;
@@ -971,6 +1063,8 @@ static void RefreshTrusted(BOOL Force)
                     gTrustPids[n].Pid = pid;
                     gTrustPids[n].Reserved = 0;
                     gTrustPids[n].CreateTime = created;
+                    TrustInfoSet(n, pid, c->Reason, img,
+                                 c->Signer[0] ? c->Signer : NULL);
                     n++;
                 }
                 continue;
@@ -983,7 +1077,7 @@ static void RefreshTrusted(BOOL Force)
         if (signer) {
             /* 厂商官方通道（publishers.txt）始终放行 */
             if (PublisherListed(signer)) {
-                trusted = TRUE;
+                trusted = TRUE; reason = 1;      /* 厂商白名单 */
             } else if (gServicingOnly) {
                 /* v2.9 白名单模型：微软签名还不够，必须是系统维护宿主；
                    cmd/powershell/esentutl/robocopy 这类哪怕微软签名也一律不信 */
@@ -991,7 +1085,7 @@ static void RefreshTrusted(BOOL Force)
                 for (i = 0; i < gTrustPubCount; i++) {
                     if (SbgSignerMatch(gTrustPubs[i], signer)) { ms = TRUE; break; }
                 }
-                if (ms && !IsShellHost(img) && IsServicingHost(img)) trusted = TRUE;
+                if (ms && !IsShellHost(img) && IsServicingHost(img)) { trusted = TRUE; reason = 2; }
             } else {
                 /* legacy=1：退回 v2.8 的“微软签名 - 通用工具黑名单”判定 */
                 for (i = 0; i < gTrustPubCount; i++) {
@@ -1005,6 +1099,7 @@ static void RefreshTrusted(BOOL Force)
             gTrustPids[n].Pid = pid;
             gTrustPids[n].Reserved = 0;
             gTrustPids[n].CreateTime = created;
+            TrustInfoSet(n, pid, reason, img, signer);
             n++;
         }
 
@@ -1012,6 +1107,9 @@ static void RefreshTrusted(BOOL Force)
         c->Pid = pid;
         wcsncpy_s(c->Exe, ARRAYSIZE(c->Exe), img, _TRUNCATE);
         c->Trusted = trusted;
+        c->Reason = reason;
+        if (signer) wcsncpy_s(c->Signer, ARRAYSIZE(c->Signer), signer, _TRUNCATE);
+        else        c->Signer[0] = 0;
         c->Stamp = tick;
     }
 
@@ -1033,14 +1131,17 @@ static void RefreshTrusted(BOOL Force)
         ULONG a, b;
         for (a = 1; a < n; a++) {
             SBG_TRUST_ENTRY v = gTrustPids[a];
+            SBG_TRUST_INFO vi = gTrustInfo[a];
             b = a;
             while (b > 0 && (gTrustPids[b - 1].Pid > v.Pid ||
                              (gTrustPids[b - 1].Pid == v.Pid &&
                               gTrustPids[b - 1].CreateTime > v.CreateTime))) {
                 gTrustPids[b] = gTrustPids[b - 1];
+                gTrustInfo[b] = gTrustInfo[b - 1];
                 b--;
             }
             gTrustPids[b] = v;
+            gTrustInfo[b] = vi;
         }
     }
 
@@ -1074,6 +1175,7 @@ static void RefreshTrusted(BOOL Force)
         memcpy(gTrustSent, gTrustPids, n * sizeof(SBG_TRUST_ENTRY));
         gTrustSentCount = n;
         gTrustLastPush = nowTick;
+        WriteTrustSnapshot(n);
         /* 只做节流日志，避免进程抖动把日志刷满 */
         if (lastLog == 0 || nowTick - lastLog > 60000) {
             lastLog = nowTick;
@@ -1258,6 +1360,8 @@ static ULONG gDrvAbi = 0;          /* 驱动 PING 回来的 ABI，0 = 还没问�
 static int   gScopeFull = 1;       /* 1 = 整树（默认） 0 = 窄口径 */
 
 static void PushDefaultPolicy(void);
+/* v2.82（G6）：把"已重定向前缀"下发进驱动，见函数定义处的说明 */
+static void PushRedirPrefixes(void);
 
 static BOOL FileStampChanged(const wchar_t* path, FILETIME* last)
 {
@@ -1438,9 +1542,67 @@ static void EnsureDirAcl(const wchar_t* path)
     if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
             L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;0x1301bf;;;BU)",
             SDDL_REVISION_1, &sd, NULL)) {
-        SetFileSecurityW(path, DACL_SECURITY_INFORMATION, sd);
+        if (!SetFileSecurityW(path, DACL_SECURITY_INFORMATION, sd))
+            LogW(L"[配置] %s 设 ACL 失败 %lu", path, GetLastError());
         LocalFree(sd);
     }
+}
+
+/* v2.82（G7）：**叶子目录**专用的窄 ACL —— 建在别人可写的容器里时用。
+   起因（外审 GPT 第②条）：C:\SbgData 走 EnsureDirAcl，那份 SDDL 带
+   (A;OICI;0x1301bf;;;BU)，是**可继承**的；于是它下面每个子目录都自动获得
+   "BU 可写"，包括 C:\SbgData\Sys（验签库归档区）。任何本地用户都能往
+   C:\SbgData\Sys\catroot2 里预置文件，进而被"合并+建联接"流程搬成正式内容。
+   这里给"承载归档数据的叶子目录"用不带 BU 的 ACL：只有 SYSTEM / Administrators
+   可写。可读仍然放开，取证和界面都能看。 */
+static void EnsureDirAclTrusted(const wchar_t* path)
+{
+    PSECURITY_DESCRIPTOR sd = NULL;
+    CreateDirectoryW(path, NULL);
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GR;;;BU)",
+            SDDL_REVISION_1, &sd, NULL)) {
+        if (!SetFileSecurityW(path, DACL_SECURITY_INFORMATION, sd))
+            LogW(L"[配置] %s 设窄 ACL 失败 %lu", path, GetLastError());
+        LocalFree(sd);
+    }
+}
+
+/* v2.82b（外审 GPT「归档区权限边界」的最后一环，实测补上）：
+   上面 EnsureDirAclTrusted 管的是"子目录本身不让人写"，但它挡不住**删除**：
+   Windows 删一个子目录有两条路——对子目录自己有 DELETE，或者对**父目录**有
+   FILE_DELETE_CHILD。C:\SbgData 这份 ACL（EnsureDirAcl）给 BU 的是 0x1301bf，
+   里面包含 FILE_DELETE_CHILD，于是任何本地用户都能把 C:\SbgData\Sys 整个删掉：
+   归档区没了、System32 下那两条联接悬空，catroot2 的写入随即落回真实
+   System32 并被密封拒掉——加密服务会以 0x13 失败，这和"归档区被人预置文件"
+   是同一类后果，只是更粗暴。实测确认当前 ACL 就长这样（icacls C:\SbgData）。
+   这里在缓存根上加一条**只作用于本级、不向下继承**的拒绝 ACE：
+       (D;DC;;;BU)  —— 普通用户不许删 C:\SbgData 的直接子项
+   不继承是关键：C:\SbgData\Users\<SID>\Temp 这些真正需要删除文件的地方不受影响。
+   重写 DACL 用 SDDL 一次性给出（顺序必须是"拒绝在前、允许在后"，否则
+   SetFileSecurity 会以 ERROR_INVALID_ACL 失败）。 */
+static void EnsureCacheRootGuard(const wchar_t* root)
+{
+    PSECURITY_DESCRIPTOR sd = NULL;
+    DWORD err;
+
+    /* 实测坑（2820 部署后发现）：SDDL 里 FILE_DELETE_CHILD **没有**助记别名。
+       按直觉写成 (D;DC;;;BU) 会被 ConvertStringSecurityDescriptorToSecurityDescriptorW
+       以 ERROR_INVALID_PARAMETER(87) 直接拒掉；旧写法又没看这个返回值，
+       整条加固静默失效——部署后 icacls 看不到拒绝项，日志里也没有任何痕迹。
+       正确串法是"类型;标志;权限;对象GUID;继承GUID;受托人"六个字段，
+       权限位用十六进制 0x40（FILE_DELETE_CHILD）。这一版把失败写进日志。 */
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:PAI(D;;0x40;;;BU)(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;0x1301bf;;;BU)",
+            SDDL_REVISION_1, &sd, NULL)) {
+        LogW(L"[配置] %s 的加固 SDDL 解析失败 %lu（归档区防删未生效）", root, GetLastError());
+        return;
+    }
+    if (!SetFileSecurityW(root, DACL_SECURITY_INFORMATION, sd)) {
+        err = GetLastError();
+        LogW(L"[配置] %s 设「禁止普通用户删除子项」ACL 失败 %lu", root, err);
+    }
+    LocalFree(sd);
 }
 
 /* v2.51（E19）：给"某个用户的私有临时目录"单独设 ACL。
@@ -1542,6 +1704,71 @@ static void MakeParentDir(const wchar_t* path)
     if (p[0]) CreateDirectoryW(p, NULL);
 }
 
+/* v2.81（E131）：路径后缀匹配。表里写的是卷内路径（"\\Windows\\debug"），
+   传进来的是带盘符的绝对路径（"C:\\Windows\\debug"），只比后缀，
+   带不带盘符、在哪个卷上都成立。 */
+static BOOL PathHasSuffix(const wchar_t* p, const wchar_t* suf)
+{
+    size_t lp, ls;
+
+    if (!p || !suf || !p[0] || !suf[0]) return FALSE;
+    lp = wcslen(p);
+    ls = wcslen(suf);
+    if (lp < ls) return FALSE;
+    if (_wcsnicmp(p + lp - ls, suf, ls) != 0) return FALSE;
+    return (lp == ls || p[lp - ls - 1] == L':' || p[lp - ls - 1] == L'\\');
+}
+
+/* v2.81（E131）：**联接目标守卫 —— 绝不允许联接指向系统树**。
+
+   事实来源（测试机 2026-12-27 00:42 遗留现场）：
+     C:\SbgData\Sys\WindowsTemp\sbglink71 -> C:\Windows\System32
+     C:\SbgData\Sys\WindowsTemp\sbglink72 -> C:\Program Files
+   而 C:\Windows\Temp 本身就是指向 C:\SbgData\Sys\WindowsTemp 的联接，于是任何
+   "递归扫一遍临时目录"的程序（Defender、磁盘清理、搜索索引、explorer）都会顺着
+   这两个链接一头栽进 System32 的三万多个文件里。实测后果：explorer.exe 私有提交
+   3740MB、峰值工作集 3357MB、页面错误 155 万次，而它整个生命周期的读取量只有
+   16MB —— 不是读盘，是遍历元数据时每节点建对象不释放。
+
+   结论：重定向的“目标”只能是 cacheroot 下的归档区。一旦目标落在 Windows、
+   Program Files、ProgramData、Users 里，这条联接就从“缓存搬家”变成了“通往系统树
+   的后门”。这里在**建联接的最后一刻**统一拒绝，任何调用方都绕不过去。 */
+static BOOL PathInSystemTree(const wchar_t* p)
+{
+    static const wchar_t* kRoot[] = {
+        L"%SystemRoot%",
+        L"%ProgramFiles%",
+        L"%ProgramFiles(x86)%",
+        L"%ProgramW6432%",
+        L"%ProgramData%",
+        L"%SystemDrive%\\Users",
+    };
+    wchar_t root[SBG_MAX_PATH];
+    wchar_t full[SBG_MAX_PATH * 2];
+    ULONG i;
+    size_t lp, lr;
+
+    if (!p || !p[0]) return FALSE;
+    /* v2.82（G13，外审 Gemini P2-16）：比较前把 8.3 短名展开成真实长名。
+       不然 C:\PROGRA~1\... 这种写法会绕过整条判定（目标是"通往系统树的后门"
+       这道闸，绕过的后果和 sbglink71/72 一样）。GetLongPathNameW 对中间段
+       也有效；失败就退回原串，保持"宁严格勿宽松"的语义不变（下面按原文比）。 */
+    if (!GetLongPathNameW(p, full, ARRAYSIZE(full))) {
+        wcsncpy_s(full, ARRAYSIZE(full), p, _TRUNCATE);
+    }
+    p = full;
+    lp = wcslen(p);
+    for (i = 0; i < ARRAYSIZE(kRoot); i++) {
+        if (!ExpandEnvironmentStringsW(kRoot[i], root, ARRAYSIZE(root)) || !root[0]) continue;
+        lr = wcslen(root);
+        if (lr == 0) continue;
+        while (lr > 3 && root[lr - 1] == L'\\') root[--lr] = 0;
+        if (lp > lr && _wcsnicmp(p, root, lr) == 0 && p[lr] == L'\\') return TRUE;
+        if (lp == lr && _wcsnicmp(p, root, lr) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
 /* 建 junction：先建空目录，再写 mount-point 重解析数据 */
 static BOOL CreateJunction(const wchar_t* Link, const wchar_t* Target)
 {
@@ -1552,6 +1779,12 @@ static BOOL CreateJunction(const wchar_t* Link, const wchar_t* Target)
     PSBG_REPARSE_MOUNT rd = (PSBG_REPARSE_MOUNT)buf;
     USHORT tch, pch;
     BOOL ok;
+
+    /* v2.81（E131）：目标守卫 —— 联接绝不指向系统树（理由见 PathInSystemTree） */
+    if (PathInSystemTree(Target)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
 
     _snwprintf_s(nt, ARRAYSIZE(nt), _TRUNCATE, L"\\??\\%s", Target);
     tch = (USHORT)wcslen(nt);
@@ -1598,14 +1831,24 @@ static BOOL GetJunctionTarget(const wchar_t* Link, wchar_t* Out, size_t Cch)
     if (!Out || Cch == 0) return FALSE;
     Out[0] = 0;
 
-    h = CreateFileW(Link, FILE_READ_ATTRIBUTES,
+    /* v2.81（E132）：这里原来只申请 FILE_READ_ATTRIBUTES，FSCTL_GET_REPARSE_POINT
+       会被拒（该 FSCTL 要求句柄带 FILE_READ_EA）。实测：服务是 SYSTEM 也读不出
+       Temp 里任何联接的目标，回指链接清扫因此一直空转。补上 FILE_READ_EA。 */
+    h = CreateFileW(Link, FILE_READ_ATTRIBUTES | FILE_READ_EA,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                     OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
     ok = DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, rd, sizeof(buf), &cb, NULL);
+    if (!ok) { DWORD e = GetLastError(); CloseHandle(h); SetLastError(e); return FALSE; }
     CloseHandle(h);
-    if (!ok || rd->ReparseTag != IO_REPARSE_TAG_MOUNT_POINT) return FALSE;
+    /* v2.82（G12）：不是 mount point（符号链接、未知 tag）时要显式给出错误码。
+       旧实现直接 return FALSE，last error 还停在 DeviceIoControl 成功时的旧值（常常是 0），
+       上层日志于是打出"错误 0"，把"明确的类型不符"伪装成"莫名其妙的失败"。 */
+    if (rd->ReparseTag != IO_REPARSE_TAG_MOUNT_POINT) {
+        SetLastError(ERROR_REPARSE_TAG_MISMATCH);
+        return FALSE;
+    }
 
     /* v2.74m：这行原来的写法是
          rd->SubstituteNameOffset + rd->SubstituteNameLength > cb - 8
@@ -1617,7 +1860,11 @@ static BOOL GetJunctionTarget(const wchar_t* Link, wchar_t* Out, size_t Cch)
        改成全程 64 位，并且要求名字区间完整落在 ReparseDataLength 之内。 */
     {
         const ULONG64 base    = (ULONG64)((const BYTE*)rd->PathBuffer - (const BYTE*)rd);
-        const ULONG64 dataEnd = base + (ULONG64)rd->ReparseDataLength;
+        /* v2.81（E132）：ReparseDataLength 只统计 8 字节头之后的数据，
+           而 PathBuffer 在 16 字节处，所以“数据末尾”的绝对偏移是 8 + ReparseDataLength，
+           不是 base + ReparseDataLength。按后者算会恒比实到长度 cb 多 8 字节，
+           检查永远失败——这就是回指链接清扫一直读不出目标、且错误码为 0 的原因。 */
+        const ULONG64 dataEnd = 8 + (ULONG64)rd->ReparseDataLength;
         const ULONG64 subBeg  = base + (ULONG64)rd->SubstituteNameOffset;
         const ULONG64 subEnd  = subBeg + (ULONG64)rd->SubstituteNameLength;
 
@@ -1666,6 +1913,71 @@ static BOOL RemoveJunction(const wchar_t* Link)
     return ok;
 }
 
+/* v2.81（E131）：**回指链接清扫**。
+   重定向目录里不该出现任何指回系统树的联接。历史遗留（旧脚本、手工试联接、
+   上一轮排查留下的 sbglinkNN）只要留一条，就会让所有“递归扫临时目录”的程序
+   顺着链接钻进 System32 / Program Files（实测把 explorer 的私有提交顶到 3.7GB）。
+   开机时扫一遍接管源目录的前两层，见到目标落在系统树里的联接当场拆掉。
+   联接本身一律不跟进去（跟进去就是无限递归）。 */
+static void SweepBackLinkDir(const wchar_t* Dir, int Depth, BOOL Log)
+{
+    WIN32_FIND_DATAW fd;
+    HANDLE hf;
+    wchar_t pat[SBG_MAX_PATH + 4];
+
+    if (Depth <= 0 || !Dir || !Dir[0]) return;
+    _snwprintf_s(pat, ARRAYSIZE(pat), _TRUNCATE, L"%s\\*", Dir);
+    hf = FindFirstFileW(pat, &fd);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    do {
+        wchar_t child[SBG_MAX_PATH], tgt[SBG_MAX_PATH];
+
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if (wcslen(Dir) + wcslen(fd.cFileName) + 2 >= SBG_MAX_PATH) continue;
+        _snwprintf_s(child, ARRAYSIZE(child), _TRUNCATE, L"%s\\%s", Dir, fd.cFileName);
+
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            if (!GetJunctionTarget(child, tgt, ARRAYSIZE(tgt))) {
+                if (Log) LogW(L"[缓存] 清扫跳过 %s（读不出联接目标，错误 %lu）", child, GetLastError());
+            } else if (PathInSystemTree(tgt)) {
+                if (RemoveJunction(child) || RemoveDirectoryW(child)) {
+                    if (Log) LogW(L"[缓存] 已拆除回指链接 %s -> %s（这条链接会让遍历程序一头钻进系统树）", child, tgt);
+                } else if (Log) {
+                    LogW(L"[缓存] 回指链接 %s -> %s 拆不掉（错误 %lu），下次开机再试", child, tgt, GetLastError());
+                }
+            } else if (Log) {
+                LogW(L"[缓存] 清扫保留 %s -> %s（目标不在系统树，属于正常联接）", child, tgt);
+            }
+            continue;                     /* 联接不跟进去，避免递归 */
+        }
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && Depth > 1)
+            SweepBackLinkDir(child, Depth - 1, Log);
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+}
+
+static void SweepBackLinks(BOOL Log)
+{
+    static const wchar_t* kScan[] = {
+        L"%SystemRoot%\\Temp",
+        L"%SystemRoot%\\Prefetch",
+        L"%SystemRoot%\\Logs",
+        L"%SystemRoot%\\System32\\LogFiles",
+        L"%SystemRoot%\\SoftwareDistribution\\Download",
+        L"%ProgramData%\\Microsoft\\Windows\\WER",
+        L"%SystemRoot%\\System32\\catroot2",
+        L"%SystemRoot%\\System32\\CatRoot",
+    };
+    ULONG i;
+
+    for (i = 0; i < ARRAYSIZE(kScan); i++) {
+        wchar_t dir[SBG_MAX_PATH];
+
+        if (!ExpandEnvironmentStringsW(kScan[i], dir, ARRAYSIZE(dir)) || !dir[0]) continue;
+        if (Log) LogW(L"[缓存] 清扫巡检 %s", dir);
+        SweepBackLinkDir(dir, 2, Log);    }
+}
+
 /* 把一项（文件或目录）搬到目标处，目标已存在时按“合并 / 覆盖”处理。
    坑：MoveFileExW 的 MOVEFILE_REPLACE_EXISTING 对目录无效，目标目录里已有同名子项时
    直接失败并返回 183(ERROR_ALREADY_EXISTS) —— 以前这里被当成“被程序占用”，
@@ -1680,6 +1992,21 @@ static BOOL SbgMergeDirs(const wchar_t* Src, const wchar_t* Dst)
     HANDLE hf;
     wchar_t pat[SBG_MAX_PATH + 4], c1[SBG_MAX_PATH], c2[SBG_MAX_PATH];
     BOOL ok = TRUE;
+    DWORD sattr = GetFileAttributesW(Src);
+
+    /* v2.82（G1，外审 GPT 第①条）：递归函数必须识别重解析点。
+       旧实现把"带 FILE_ATTRIBUTE_REPARSE_POINT 的目录"当普通目录枚举，
+       FindNextFileW 会顺着联接走进**目标端**，于是"合并/清理"变成了
+       在目标树的真实文件上做删除与改名。这正是 v2.81 之前 sbglink71/72
+       事故的同源问题（当时的现象是 explorer 私有提交涨到 3.7GB）。
+       现在的口径：源端是联接就只拆链接本身（RemoveDirectoryW 删的是
+       重解析点，不碰目标内容）；目标端是联接就一律不动（绝不穿透写）。 */
+    if (sattr != INVALID_FILE_ATTRIBUTES && (sattr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        if (RemoveDirectoryW(Src)) return TRUE;
+        gLastMoveErr = GetLastError();
+        LogW(L"[缓存] 合并时遇到联接 %s，拆链失败 %lu（不穿透目标）", Src, gLastMoveErr);
+        return FALSE;
+    }
 
     _snwprintf_s(pat, ARRAYSIZE(pat), _TRUNCATE, L"%s\\*", Src);
     hf = FindFirstFileW(pat, &fd);
@@ -1700,8 +2027,24 @@ static BOOL SbgMergeMove(const wchar_t* Src, const wchar_t* Dst)
 {
     DWORD sa = GetFileAttributesW(Src);
     DWORD da = GetFileAttributesW(Dst);
+    wchar_t aside[SBG_MAX_PATH + 16];
 
     if (sa == INVALID_FILE_ATTRIBUTES) return TRUE;   /* 源已经没了，视为搬完 */
+
+    /* v2.82（G1）：源端是重解析点 -> 只拆链接本身，绝不穿透到目标内容 */
+    if (sa & FILE_ATTRIBUTE_REPARSE_POINT) {
+        if (RemoveDirectoryW(Src)) return TRUE;
+        gLastMoveErr = GetLastError();
+        LogW(L"[缓存] 拆联接失败 %s（错误 %lu），不穿透目标", Src, gLastMoveErr);
+        return FALSE;
+    }
+    /* v2.82（G1）：目标端是重解析点 -> 一旦 MoveFileEx 穿透写，就是往目标树里
+       塞东西；直接拒绝，交给人处理。 */
+    if (da != INVALID_FILE_ATTRIBUTES && (da & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        gLastMoveErr = ERROR_CANT_ACCESS_FILE;
+        LogW(L"[缓存] 合并目标 %s 是联接，拒绝写入", Dst);
+        return FALSE;
+    }
 
     if (da == INVALID_FILE_ATTRIBUTES) {
         if (MoveFileExW(Src, Dst, MOVEFILE_REPLACE_EXISTING)) return TRUE;
@@ -1712,11 +2055,26 @@ static BOOL SbgMergeMove(const wchar_t* Src, const wchar_t* Dst)
     if ((sa & FILE_ATTRIBUTE_DIRECTORY) && (da & FILE_ATTRIBUTE_DIRECTORY))
         return SbgMergeDirs(Src, Dst);
 
-    /* 同名文件：先清掉目标，再搬（目标是我们自己的归档区，覆盖是安全的） */
+    /* 同名文件：v2.82（G1）改成"先改名暂存、成功后删暂存、失败回滚"。
+       旧实现是 `DeleteFileW(Dst)` 再 `MoveFileEx`，中间任何一步失败
+       （源被占用、跨卷失败、权限错误）都会留下"归档副本已经没了、源也没搬进来"
+       的死局，而调用方还以为合并失败可以重试 —— 重试也救不回来。 */
+    _snwprintf_s(aside, ARRAYSIZE(aside), _TRUNCATE, L"%s.sbgold", Dst);
+    DeleteFileW(aside);                      /* 清掉上一轮可能残留的暂存 */
     SetFileAttributesW(Dst, FILE_ATTRIBUTE_NORMAL);
-    if (!DeleteFileW(Dst)) { gLastMoveErr = GetLastError(); return FALSE; }
-    if (MoveFileExW(Src, Dst, MOVEFILE_REPLACE_EXISTING)) return TRUE;
+    if (!MoveFileExW(Dst, aside, MOVEFILE_REPLACE_EXISTING)) {
+        gLastMoveErr = GetLastError();
+        return FALSE;
+    }
+    if (MoveFileExW(Src, Dst, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(aside);
+        return TRUE;
+    }
     gLastMoveErr = GetLastError();
+    /* 回滚：把暂存的原件放回原位，保证"归档区里永远至少有一份" */
+    if (!MoveFileExW(aside, Dst, MOVEFILE_REPLACE_EXISTING)) {
+        LogW(L"[缓存] 回滚失败：%s 暂存在 %s.sbgold，请人工确认", Dst, Dst);
+    }
     return FALSE;
 }
 
@@ -1727,10 +2085,27 @@ static int MoveDirContents(const wchar_t* From, const wchar_t* To)
     HANDLE hf;
     wchar_t pat[SBG_MAX_PATH + 4], child[SBG_MAX_PATH], to[SBG_MAX_PATH];
     int fail = 0;
+    DWORD fattr = GetFileAttributesW(From);
+
+    /* v2.82（G1）：源端是联接时不能枚举（否则枚举的是目标树） */
+    if (fattr != INVALID_FILE_ATTRIBUTES && (fattr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        LogW(L"[缓存] MoveDirContents 源 %s 是联接，拒绝枚举", From);
+        return 1;
+    }
 
     _snwprintf_s(pat, ARRAYSIZE(pat), _TRUNCATE, L"%s\\*", From);
     hf = FindFirstFileW(pat, &fd);
-    if (hf == INVALID_HANDLE_VALUE) return 0;
+    if (hf == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        /* v2.82（G1）：目录不存在 = 本来就空，可以当成功；
+           其它任何错误（拒绝访问、介质错误）都是"我们看不到里面的东西"，
+           必须报失败 —— 旧实现一律 return 0，于是"读不动 => 当成搬完了 =>
+           上层继续把目录删掉/建联接"，等于把没搬走的数据直接判死刑。 */
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) return 0;
+        gLastMoveErr = e;
+        LogW(L"[缓存] 枚举 %s 失败 %lu，按失败处理", From, e);
+        return 1;
+    }
     do {
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
         _snwprintf_s(child, ARRAYSIZE(child), _TRUNCATE, L"%s\\%s", From, fd.cFileName);
@@ -1836,6 +2211,16 @@ static int QueueDeleteTree(const wchar_t* Path)
 
     if (attr == INVALID_FILE_ATTRIBUTES) return 0;
 
+    /* v2.82（G1）：重解析点只登记它自己。绝不递归进去 —— 递归进去枚举的是
+       目标树，排进重启删除队列的也是目标树里的真实文件（v2.81 之前
+       sbglink71/72 那次的伤害路径）。联接本身用 MOVEFILE_DELAY_UNTIL_REBOOT
+       删除时，smss 删的是重解析点，不会动目标内容。 */
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+        if (PendingHasDelete(Path)) return 1;
+        if (MoveFileExW(Path, NULL, MOVEFILE_DELAY_UNTIL_REBOOT)) return 1;
+        return 0;
+    }
+
     if (attr & FILE_ATTRIBUTE_DIRECTORY) {
         WIN32_FIND_DATAW fd;
         HANDLE hf;
@@ -1870,6 +2255,14 @@ static int PurgeTree(const wchar_t* Path, BOOL AllowQueue)
     int worst = 0;
 
     if (attr == INVALID_FILE_ATTRIBUTES) return 0;
+
+    /* v2.82（G1）：联接只删链接本身（RemoveDirectoryW 对重解析点删的就是
+       那个点），不枚举、不递归。 */
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+        if (RemoveDirectoryW(Path)) return 0;
+        if (!AllowQueue) return 1;
+        return (QueueDeleteTree(Path) > 0) ? 1 : 2;
+    }
 
     if (attr & FILE_ATTRIBUTE_DIRECTORY) {
         WIN32_FIND_DATAW fd;
@@ -2116,6 +2509,14 @@ static BOOL TryLinkDir(const wchar_t* Src, const wchar_t* Dst, const wchar_t* Na
 {
     PSECURITY_DESCRIPTOR sd = NULL;
 
+    /* v2.81（E131）：目标守卫（见 PathInSystemTree）。宁可这个目录不接管，
+       也绝不建一条“通往系统树”的联接。 */
+    if (PathInSystemTree(Dst)) {
+        if (Log) LogW(L"[缓存] 拒绝接管 %s：目标 %s 在系统树内（联接会把遍历程序引进系统盘）", Src, Dst);
+        RememberLink(Name, Src, Dst, FALSE);
+        return FALSE;
+    }
+
     if (PathIsReparse(Src)) {
         wchar_t tgt[SBG_MAX_PATH];
 
@@ -2164,7 +2565,19 @@ static BOOL TryLinkDir(const wchar_t* Src, const wchar_t* Dst, const wchar_t* Na
             RememberLink(Name, Src, Dst, FALSE);
             return FALSE;
         }
-        if (sd) { SetFileSecurityW(Src, DACL_SECURITY_INFORMATION, sd); LocalFree(sd); }
+        if (sd) {
+            /* v2.82（G7）：ACL 收紧失败就不建联接（否则悬着一个宽松可写目录） */
+            if (!SetFileSecurityW(Src, DACL_SECURITY_INFORMATION, sd)) {
+                DWORD eAcl = GetLastError();
+                LocalFree(sd);
+                RemoveDirectoryW(Src);
+                MoveFileExW(Dst, Src, 0);
+                if (Log) LogW(L"[缓存] %s 收紧 ACL 失败（错误 %lu），已回滚", Src, eAcl);
+                RememberLink(Name, Src, Dst, FALSE);
+                return FALSE;
+            }
+            LocalFree(sd);
+        }
         if (!CreateJunction(Src, Dst)) {
             DWORD e2 = GetLastError();
 
@@ -2183,6 +2596,296 @@ static BOOL TryLinkDir(const wchar_t* Src, const wchar_t* Dst, const wchar_t* Na
     /* rename 不行（父目录没有 DELETE_CHILD，或目标目录已存在）：就地清空再变联接 */
     if (sd) LocalFree(sd);
     return JunctionInPlace(Src, Dst, Name, Log);
+}
+
+/* v2.81（E131）：**活目录**名单 —— 被系统服务长期打开、内容又只是可重建缓存的那类目录。
+   catroot2 / CatRoot 是 CryptoAPI 的验签目录库（CryptSvc 随时开着 *.db、*.cat），
+   走 JunctionInPlace（先清空源目录再变联接）等于把正在用的库拆了重建，不能这么干。 */
+static BOOL IsLiveCache(const wchar_t* Src)
+{
+    static const wchar_t* kLive[] = {
+        L"\\Windows\\System32\\catroot2",
+        L"\\Windows\\System32\\CatRoot",
+    };
+    ULONG i;
+
+    for (i = 0; i < ARRAYSIZE(kLive); i++)
+        if (PathHasSuffix(Src, kLive[i])) return TRUE;
+    return FALSE;
+}
+
+/* v2.81（E131）：重启改名队列里是否已经有这条源路径。
+   每次服务重启都会走一遍接管流程，不做去重就会往 PendingFileRenameOperations
+   里反复追加同一对（实测 23:31 与 23:44 各追加一次，队列里出现两对同样的
+   catroot2）。多出来的那对在下次开机必然失败（源已经不在了），只是脏数据。 */
+static BOOL QueueHasRename(const wchar_t* Src)
+{
+    HKEY k;
+    DWORD type = 0, cb = 0;
+    wchar_t* buf;
+    wchar_t want[MAX_PATH * 2];
+    const wchar_t* p;
+    BOOL found = FALSE;
+
+    _snwprintf_s(want, ARRAYSIZE(want), _TRUNCATE, L"\\??\\%s", Src);
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager",
+                      0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+        return FALSE;
+    if (RegQueryValueExW(k, L"PendingFileRenameOperations", NULL, &type, NULL, &cb) != ERROR_SUCCESS ||
+        cb < 4 || type != REG_MULTI_SZ) {
+        RegCloseKey(k);
+        return FALSE;
+    }
+    buf = (wchar_t*)LocalAlloc(LMEM_FIXED, cb + sizeof(wchar_t));
+    if (buf) {
+        DWORD cb2 = cb;
+
+        if (RegQueryValueExW(k, L"PendingFileRenameOperations", NULL, &type,
+                             (LPBYTE)buf, &cb2) == ERROR_SUCCESS && cb2 >= sizeof(wchar_t)) {
+            buf[cb2 / sizeof(wchar_t) - 1] = 0;
+            /* v2.82（G2）：条目是**成对**的（源, 目的），必须按对步进。
+               旧实现 p += wcslen(p)+1 只跨过源串，下一轮就把"目的串"当成
+               新的源来比，于是"目的路径里恰好含这条源"的无关条目会被误判成
+               "已经在队列里"，真正该排队的那一对反而不排。
+               另外 "*1" 只有两个字符，遇到单字符 "*" 时 q += 2 会越过字符串
+               结尾（读到一个 wchar_t 之外的垃圾）。 */
+            for (p = buf; *p; ) {
+                const wchar_t* q = p;
+                const wchar_t* dst = p + wcslen(p) + 1;
+
+                if (q[0] == L'*' && q[1]) q += 2;
+                if (_wcsicmp(q, want) == 0) { found = TRUE; break; }
+                p = dst + wcslen(dst) + 1;
+            }
+        }
+        LocalFree(buf);
+    }
+    RegCloseKey(k);
+    return found;
+}
+
+/* v2.81（E131）：**活目录接管**（catroot2 / CatRoot 专用），只走两条非破坏路径：
+     1) 整目录 rename 到归档区（没有打开句柄时立刻成功），原位建同 DACL 的空目录 + 联接；
+     2) rename 报共享冲突就登记到“重启改名”队列，下次开机由 smss 在服务起来之前搬走，
+        服务随后在空位补联接。
+   任何情况下都**不删源目录里的东西** —— 这是与 JunctionInPlace 的唯一区别，
+   也是敢对验签库动手的前提。                                                     */
+/* v2.82（G7）：这个目录的属主是不是 SYSTEM / Administrators。
+   用来判断"归档区里同名的那一份是不是我们自己搬过去的"。普通用户建的目录
+   属主是他自己，因此预置目录/路径劫持会被这一条挡在门外。 */
+static BOOL SbgDirTrustedOwner(const wchar_t* Path)
+{
+    PSECURITY_DESCRIPTOR sd = NULL;
+    PSID owner = NULL;
+    BOOL trusted = FALSE;
+    static const wchar_t* kTrusted[] = { L"S-1-5-18", L"S-1-5-32-544" };
+    ULONG i;
+
+    if (GetNamedSecurityInfoW((LPWSTR)Path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                              &owner, NULL, NULL, NULL, &sd) != ERROR_SUCCESS)
+        return FALSE;
+    if (owner) {
+        for (i = 0; i < ARRAYSIZE(kTrusted); i++) {
+            PSID want = NULL;
+            if (ConvertStringSidToSidW(kTrusted[i], &want)) {
+                if (EqualSid(owner, want)) trusted = TRUE;
+                LocalFree(want);
+            }
+            if (trusted) break;
+        }
+    }
+    if (sd) LocalFree(sd);
+    return trusted;
+}
+
+static BOOL TryLinkDirLive(const wchar_t* Src, const wchar_t* Dst, const wchar_t* Name, BOOL Log)
+{
+    PSECURITY_DESCRIPTOR sd = NULL;
+    BOOL allowQ;
+    DWORD eRename = 0;
+
+    if (PathInSystemTree(Dst)) {
+        if (Log) LogW(L"[缓存] 拒绝接管 %s：目标 %s 在系统树内", Src, Dst);
+        RememberLink(Name, Src, Dst, FALSE);
+        return FALSE;
+    }
+
+    if (PathIsReparse(Src)) {
+        wchar_t tgt[SBG_MAX_PATH];
+
+        /* v2.82（G12）：解析不出来时**不能**当成"这是我们的联接"。
+           旧实现 GetJunctionTarget 失败就直接落到下面 RememberLink(...,TRUE)，
+           于是任意形态的重解析点（符号链接、mount point、未知 tag）都被登记成
+           "已接管"，界面显示正常、实际什么保护都没落地。现在区分三种：
+             · 解析成功且指向我们的 Dst -> 就是我们的，登记成功；
+             · 解析成功但指向别处       -> 外部受理，不接管；
+             · 解析失败                 -> 不明重解析点，不认领、留痕。 */
+        if (!GetJunctionTarget(Src, tgt, ARRAYSIZE(tgt))) {
+            RememberLink(Name, Src, Dst, FALSE);
+            if (Log) LogW(L"[缓存] %s 是重解析点但解析不出目标（错误 %lu），不认领", Src, GetLastError());
+            return FALSE;
+        }
+        if (_wcsicmp(tgt, Dst) != 0) {
+            RememberLink(Name, Src, tgt, FALSE);
+            if (Log) LogW(L"[缓存] %s 已由外部受理 (%s)，本程序不接管", Src, tgt);
+            return TRUE;
+        }
+        RememberLink(Name, Src, Dst, TRUE);
+        if (Log) LogW(L"[缓存] 已接管 %s", Src);
+        return TRUE;
+    }
+
+    if (GetFileAttributesW(Src) == INVALID_FILE_ATTRIBUTES) {
+        MakeParentDir(Dst);
+        CreateDirectoryW(Src, NULL);
+        if (PathIsDir(Dst) || CreateDirectoryW(Dst, NULL) || PathIsDir(Dst)) {
+            if (CreateJunction(Src, Dst)) {
+                RememberLink(Name, Src, Dst, TRUE);
+                if (Log) LogW(L"[缓存] 接管 %s -> %s", Src, Dst);
+                return TRUE;
+            }
+        }
+        RememberLink(Name, Src, Dst, FALSE);
+        return FALSE;
+    }
+
+    if (PathIsDir(Dst)) {
+        /* 归档区已有同名副本。典型来源两种：
+             ① 上次开机由 smss 按 PendingFileRenameOperations 把目录改名过去了，
+                而 Windows 又在原位新建了一个空目录（验签库第一次用时自动重建）；
+             ② 用户手工搬过。
+           v2.81 第一版在这里直接"跳过"，结果 ① 会让接管永远卡死 —— 原位那个新目录
+           再也没人处理，密封模式的拒绝照旧。现在改成：把原位内容并进归档区
+           （同名项原地保留，不作覆盖），清空后原位删掉、重建、变联接。
+           搬不动的项一律保持原状，绝不强删。
+
+           v2.82（G7，外审 GPT 第②条）：合并前必须先确认"归档区那一份是可信的"。
+           旧实现见到 Dst 存在就合并、并把 **Dst 自己的 DACL** 抄回原位路径 ——
+           C:\SbgData 及其子目录在原版本里给 BU 留了可继承的写权限，任何本地用户
+           都能预先造一个 C:\SbgData\Sys\catroot2 并在里面放文件；一旦被合并+建联接，
+           这些文件就成了验签库的正式内容（DLL/目录库投毒面），而抄回去的 DACL
+           还会把原位目录也放成可写。现在的门槛：
+             · Dst 不能是重解析点（否则合并即穿透）；
+             · Dst 的属主必须是 SYSTEM 或 Administrators（预置目录的属主是建它的人）；
+           两条任一不满足就停止接管、记录状态，交给人处理。 */
+        int left;
+        PSECURITY_DESCRIPTOR sdAcl = NULL;
+        DWORD dattr = GetFileAttributesW(Dst);
+
+        if (dattr != INVALID_FILE_ATTRIBUTES && (dattr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            if (Log) LogW(L"[缓存] 拒绝接管 %s：归档区 %s 是联接", Src, Dst);
+            RememberLink(Name, Src, Dst, FALSE);
+            return FALSE;
+        }
+        if (!SbgDirTrustedOwner(Dst)) {
+            if (Log) LogW(L"[缓存] 拒绝接管 %s：归档区 %s 的属主不是 SYSTEM/Administrators（可能是预置目录）",
+                          Src, Dst);
+            RememberLink(Name, Src, Dst, FALSE);
+            return FALSE;
+        }
+
+        left = MoveDirContents(Src, Dst);
+        if (left) {
+            if (Log) LogW(L"[缓存] %s 有 %d 项并进归档区失败，本次保持原状", Src, left);
+            RememberLink(Name, Src, Dst, FALSE);
+            return FALSE;
+        }
+        /* 归档区那份是原装的，DACL 也从它身上取（原位新建的目录只有继承来的宽松 ACL） */
+        GetNamedSecurityInfoW((LPWSTR)Dst, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                              NULL, NULL, NULL, NULL, &sdAcl);
+        if (!RemoveDirectoryW(Src)) {
+            if (Log) LogW(L"[缓存] %s 已并空但删不掉（错误 %lu），下次开机再试", Src, GetLastError());
+            if (sdAcl) LocalFree(sdAcl);
+            RememberLink(Name, Src, Dst, FALSE);
+            return FALSE;
+        }
+        CreateDirectoryW(Src, NULL);
+        if (sdAcl) {
+            /* v2.82（G7）：SetFileSecurityW 的返回值必须看。失败就意味着原位目录
+               停在继承来的宽松 ACL 上，此时建联接等于把"可被别人替换内容"的
+               目录挂到验签库位置。失败就回滚（把空目录删掉，保持原状）。 */
+            if (!SetFileSecurityW(Src, DACL_SECURITY_INFORMATION, sdAcl)) {
+                DWORD eAcl = GetLastError();
+                LocalFree(sdAcl);
+                RemoveDirectoryW(Src);
+                if (Log) LogW(L"[缓存] %s 收紧 ACL 失败（错误 %lu），放弃本次接管", Src, eAcl);
+                RememberLink(Name, Src, Dst, FALSE);
+                return FALSE;
+            }
+            LocalFree(sdAcl);
+        }
+        if (!CreateJunction(Src, Dst)) {
+            DWORD e3 = GetLastError();
+            if (Log) LogW(L"[缓存] %s 合并后建联接失败（错误 %lu），原位已重建为空目录", Src, e3);
+            RememberLink(Name, Src, Dst, FALSE);
+            return FALSE;
+        }
+        RememberLink(Name, Src, Dst, TRUE);
+        if (Log) LogW(L"[缓存] 已合并并接管 %s -> %s", Src, Dst);
+        return TRUE;
+    }
+
+    allowQ = !QueueDoneHas(Src);
+    GetNamedSecurityInfoW((LPWSTR)Src, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                          NULL, NULL, NULL, NULL, &sd);
+    MakeParentDir(Dst);
+
+    if (MoveFileExW(Src, Dst, 0)) {
+        if (!CreateDirectoryW(Src, NULL)) {
+            MoveFileExW(Dst, Src, 0);
+            if (sd) LocalFree(sd);
+            RememberLink(Name, Src, Dst, FALSE);
+            return FALSE;
+        }
+        if (sd) {
+            /* v2.82（G7）：ACL 收紧失败就不建联接（否则悬着一个宽松可写目录） */
+            if (!SetFileSecurityW(Src, DACL_SECURITY_INFORMATION, sd)) {
+                DWORD eAcl = GetLastError();
+                LocalFree(sd);
+                RemoveDirectoryW(Src);
+                MoveFileExW(Dst, Src, 0);
+                if (Log) LogW(L"[缓存] %s 收紧 ACL 失败（错误 %lu），已回滚", Src, eAcl);
+                RememberLink(Name, Src, Dst, FALSE);
+                return FALSE;
+            }
+            LocalFree(sd);
+        }
+        if (!CreateJunction(Src, Dst)) {
+            DWORD e2 = GetLastError();
+
+            RemoveDirectoryW(Src);
+            MoveFileExW(Dst, Src, 0);          /* 回滚，绝不留“目录消失”的现场 */
+            if (Log) LogW(L"[缓存] 建联接失败，已回滚 %s（错误 %lu）", Src, e2);
+            RememberLink(Name, Src, Dst, FALSE);
+            return FALSE;
+        }
+        RememberLink(Name, Src, Dst, TRUE);
+        ClearPendingUnder(Src);
+        if (Log) LogW(L"[缓存] 接管 %s -> %s（当时无人占用）", Src, Dst);
+        return TRUE;
+    }
+
+    if (sd) { LocalFree(sd); sd = NULL; }
+    eRename = GetLastError();          /* rename 失败的真实原因（目录被占用通常是 5） */
+
+    if (allowQ) {
+        /* 被占用：交给 smss 在下次开机、服务启动之前改名。源目录里一个文件都不动。
+           v2.81：先查队列里有没有同一对，避免每次服务重启都追加一份。 */
+        if (QueueHasRename(Src)) {
+            if (Log) LogW(L"[缓存] %s 已在下次开机的改名队列里，本次不再重复登记", Src);
+        } else if (MoveFileExW(Src, Dst, MOVEFILE_DELAY_UNTIL_REBOOT)) {
+            QueueDoneAdd(Src);
+            RememberLink(Name, Src, Dst, FALSE);
+            if (Log) LogW(L"[缓存] %s 正被系统占用（rename 错误 %lu），已排进下次开机改名队列，开机后自动补联接",
+                          Src, eRename);
+            return FALSE;
+        } else if (Log) {
+            LogW(L"[缓存] %s 既搬不动也排不进队列（rename 错误 %lu，排队错误 %lu），保持原状",
+                  Src, eRename, GetLastError());
+        }
+    }
+    RememberLink(Name, Src, Dst, FALSE);
+    return FALSE;
 }
 
 static void EnsureSubDir(const wchar_t* Root, const wchar_t* Sub)
@@ -2228,7 +2931,15 @@ static void LinkSystemCaches(BOOL Log)
     };
     ULONG i;
 
-    EnsureSubDir(gCacheRoot, L"Sys");
+    /* v2.82（G7）：Sys 与它下面每个归档叶子都改用窄 ACL。
+       C:\SbgData 本身仍按 EnsureDirAcl 给"普通用户可写"（历史语义不变，托盘/面板
+       与旧脚本都依赖它），但**承载归档数据的 Sys 树**不能继承那份 BU 可写 ——
+       否则本地用户可预置目录/文件，被合并流程搬成正式内容。 */
+    {
+        wchar_t sysdir[SBG_MAX_PATH];
+        _snwprintf_s(sysdir, ARRAYSIZE(sysdir), _TRUNCATE, L"%s\\Sys", gCacheRoot);
+        EnsureDirAclTrusted(sysdir);
+    }
     for (i = 0; i < ARRAYSIZE(kSrc); i++) {
         wchar_t src[SBG_MAX_PATH], dst[SBG_MAX_PATH], root[SBG_MAX_PATH];
 
@@ -2236,6 +2947,41 @@ static void LinkSystemCaches(BOOL Log)
         _snwprintf_s(root, ARRAYSIZE(root), _TRUNCATE, L"%s\\Sys", gCacheRoot);
         _snwprintf_s(dst, ARRAYSIZE(dst), _TRUNCATE, L"%s\\%s", root, kLeaf[i]);
         TryLinkDir(src, dst, kLeaf[i], Log);
+        EnsureDirAclTrusted(dst);          /* v2.82（G7）：不可继承 BU 写 */
+    }
+
+    /* v2.81（E131）：**验签目录库（catroot2 / CatRoot）纳入重定向**。
+
+       机制事实（CryptoAPI）：每次签名校验（WinVerifyTrust / 驱动安装 / Windows
+       更新装包 / 应用自校验），CryptoAPI 都会把自己的目录库当缓存写：正常情况写
+       *.db 与 *.cat，出错时写 dberr.txt。密封模式下这些写必然被拒（错误 19 =
+       STATUS_MEDIA_WRITE_PROTECTED，dberr.txt 里就是 0x13），于是形成最热的一条闭环：
+        验签 → 写库失败 → 结果没缓存下来 → 下一个进程再验一遍 → 再失败。
+       实测（VM 2026-12-28 开机 100 秒窗口）：CatRoot / catroot2 相关拒绝占全部
+       拒绝的绝大多数，单分钟拒 147 次，是"开机头两分钟很卡"的主要放大器之一。
+
+       改法：把这两个目录也搬到 cacheroot\Sys 下、原位留联接，写就落在不受保护的
+       归档区，缓存能正常落盘。**必须用 TryLinkDirLive**：这两个库里 CryptSvc
+       正开着句柄，JunctionInPlace 的"先清空源目录"等于拆库重建，不能用在活目录上。 */
+    {
+        static const wchar_t* kLiveSrc[] = {
+            L"%SystemRoot%\\System32\\catroot2",
+            L"%SystemRoot%\\System32\\CatRoot",
+        };
+        static const wchar_t* kLiveLeaf[] = {
+            L"catroot2", L"CatRoot",
+        };
+        wchar_t lroot[SBG_MAX_PATH];
+
+        _snwprintf_s(lroot, ARRAYSIZE(lroot), _TRUNCATE, L"%s\\Sys", gCacheRoot);
+        for (i = 0; i < ARRAYSIZE(kLiveSrc); i++) {
+            wchar_t src[SBG_MAX_PATH], dst[SBG_MAX_PATH];
+
+            if (!ExpandEnvironmentStringsW(kLiveSrc[i], src, ARRAYSIZE(src))) continue;
+            _snwprintf_s(dst, ARRAYSIZE(dst), _TRUNCATE, L"%s\\%s", lroot, kLiveLeaf[i]);
+            TryLinkDirLive(src, dst, kLiveLeaf[i], Log);
+            EnsureDirAclTrusted(dst);      /* v2.82（G7）：验签库归档区同样不给 BU 写 */
+        }
     }
 }
 
@@ -2293,7 +3039,7 @@ static void LinkUserCaches(BOOL Log)
 static void RestoreLinks(void)
 {
     HKEY k;
-    wchar_t names[32][96];
+    wchar_t names[64][96];
     DWORD n = 0, i, idx = 0;
 
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, SBG_BAK_KEY L"\\Links", 0,
@@ -2329,17 +3075,32 @@ static void RestoreLinks(void)
             BOOL cleared = RemoveJunction(src);
 
             if (!cleared) cleared = RemoveDirectoryW(src);
+            /* v2.82（G10，外审 GPT 第⑥条）：拆联接失败必须**立刻停手**。
+               旧实现不管拆没拆成都往下走：CreateDirectoryW + MoveDirContents(dst, src)。
+               如果 src 仍然是联接，MoveDirContents(dst, src) 等于把归档区的内容
+               搬回它自己（dst -> src 经联接又指回 dst），随后 SbgMergeMove 在
+               "同名文件"分支里把归档副本删掉重搬 —— 真实数据丢失路径。
+               现在的口径：没拆掉就保留记录、下次再试，绝不进合并分支。 */
+            if (!cleared || PathIsReparse(src)) {
+                LogW(L"[缓存] 还原失败：%s 的联接拆不掉（错误 %lu），保留记录下次再试", src, GetLastError());
+                continue;                     /* 不删记录、不合并 */
+            }
             if (PathIsDir(dst)) {
                 int fail;
 
                 CreateDirectoryW(src, NULL);
                 fail = MoveDirContents(dst, src);
-                if (fail)
-                    LogW(L"[缓存] 还原不完整，%d 项没搬回：%s", fail, src);
-                else
-                    LogW(L"[缓存] 已还原 %s", src);
+                if (fail) {
+                    /* 搬不完整：保留记录，下一轮再搬（归档区那份还在，不会丢） */
+                    LogW(L"[缓存] 还原不完整，%d 项没搬回，保留记录：%s", fail, src);
+                    continue;
+                }
+                LogW(L"[缓存] 已还原 %s", src);
             }
+            RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, SBG_BAK_KEY L"\\Links", names[i]);
+            continue;
         }
+        /* 不是联接：说明本来就没接管成功（或已被别人还原），清掉展示记录即可 */
         RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, SBG_BAK_KEY L"\\Links", names[i]);
     }
 }
@@ -2360,21 +3121,11 @@ static const wchar_t* kNeverLink[] = {
 static BOOL SbgLinkNever(const wchar_t* Src)
 {
     ULONG i;
-    size_t ls;
 
     if (!Src || !Src[0]) return FALSE;
-    ls = wcslen(Src);
-    /* v2.74n 修正：表里写的是 "\\Windows\\debug"（卷内相对路径），传进来的 Src 是
-       "C:\\Windows\\debug"（带盘符的绝对路径），第一版用前缀比较永远不命中，
-       于是重试、排队一文不少地照旧。改成**后缀比较**：任何以 "\\Windows\\debug"
-       结尾的绝对路径都算，带不带盘符、哪个卷都对得上。 */
-    for (i = 0; i < ARRAYSIZE(kNeverLink); i++) {
-        size_t l = wcslen(kNeverLink[i]);
-        if (ls < l) continue;
-        if (_wcsnicmp(Src + ls - l, kNeverLink[i], l) == 0 &&
-            (ls == l || Src[ls - l - 1] == L':' || Src[ls - l - 1] == L'\\'))
-            return TRUE;
-    }
+    /* v2.81（E131）：改用公共后缀比较 PathHasSuffix，与 IsLiveCache 共用一套规则。 */
+    for (i = 0; i < ARRAYSIZE(kNeverLink); i++)
+        if (PathHasSuffix(Src, kNeverLink[i])) return TRUE;
     return FALSE;
 }
 
@@ -2415,7 +3166,22 @@ static void RetryLinkPending(void)
             LogW(L"[缓存] %s 内有系统常驻占用文件，判定为不可接管，已停止重试（不再排删除、不再提示）", src);
             continue;
         }
-        TryLinkDir(src, dst, names[i] + 1, TRUE);
+        /* v2.81（E131）：活目录（catroot2 / CatRoot）每轮开机只试一次。
+           它们平时被 CryptSvc 开着句柄，5 分钟一轮的重试除了每轮刷两行日志、
+           什么也做不成。真正的接管点是"开机那一刻"：PendingFileRenameOperations
+           由 smss 在任何服务起来之前处理，服务随后在空位补联接。
+           v2.82（G11，外审 Gemini P1-1）：打标必须放在 TryLinkDirLive **之后**。
+           它内部写着 allowQ = !QueueDoneHas(Src)，先 QueueDoneAdd 就等于把
+           "被占用时排进下次开机改名队列"那段整块变成死代码（allowQ 恒 FALSE），
+           表现就是 catroot2 永远接管不上、日志每轮一句"保持原状"。
+           所以改成：先试一次，失败了再打标节流。 */
+        if (IsLiveCache(src)) {
+            if (QueueDoneHas(src)) continue;
+            if (!TryLinkDirLive(src, dst, names[i] + 1, TRUE))
+                QueueDoneAdd(src);
+        } else {
+            TryLinkDir(src, dst, names[i] + 1, TRUE);
+        }
     }
 }
 
@@ -2550,6 +3316,7 @@ static void ApplyCacheRedirect(BOOL Log)
 
     /* 1) 目录骨架：根 / Temp / Users / Cache */
     EnsureDirAcl(gCacheRoot);
+    EnsureCacheRootGuard(gCacheRoot);   /* v2.82b：先落"不许删子项"，再往下铺骨架 */
     _snwprintf_s(path, ARRAYSIZE(path), _TRUNCATE, L"%s\\Temp", gCacheRoot);
     EnsureDirAcl(path);
     _snwprintf_s(path, ARRAYSIZE(path), _TRUNCATE, L"%s\\Users", gCacheRoot);
@@ -2587,6 +3354,7 @@ static void ApplyCacheRedirect(BOOL Log)
 
     /* 6) 整机缓存目录：junction 接管。这些路径是写死在程序里的，
           改环境变量对它们无效，只能把目录本身换掉 */
+    SweepBackLinks(Log);          /* v2.81：先拆掉指回系统树的链接，再谈接管 */
     LinkSystemCaches(Log);
     LinkUserCaches(Log);
 
@@ -3255,6 +4023,44 @@ static BOOL SbgHasOutsideLink(const wchar_t* Path, const wchar_t* SysRoot)
     return outside;
 }
 
+/* v2.0（自愈修复）：baseline.dat 丢失/为空时，按内置清单（SbgBaselineItems）现算一份出来。
+   缺陷背景：baseline.dat 是运行时生成的，安装包本身不带。一旦它被删掉或写坏，
+   VerifySealTier 在 n == 0 处**直接 return -1**——连 BuildIfMissing 那条自愈分支都走不到，
+   于是封章永久"未建立"：面板点校验必报错、服务日志每次开机刷"没有可用基线"、
+   SbgTreeQuick 每次开机记一条失败。而且这个状态不会自己好，只能人工进维护模式 seal build。
+   返回 0=已重建，-1=写不了（多为密封态下安装目录只读，需要维护模式） */
+static int SealBootstrapBaseline(void)
+{
+    wchar_t basePath[MAX_PATH], tmp[MAX_PATH], path[MAX_PATH], hex[80];
+    const wchar_t* sysroot = _wgetenv(L"SystemRoot");
+    ULONG i, wrote = 0;
+    FILE* f = NULL;
+
+    if (!sysroot) sysroot = L"C:\\Windows";
+    _snwprintf_s(basePath, MAX_PATH, _TRUNCATE, L"%s\\%s", gDir, BASELINE_FILE);
+    _snwprintf_s(tmp, MAX_PATH, _TRUNCATE, L"%s.tmp", basePath);
+
+    if (_wfopen_s(&f, tmp, L"w, ccs=UTF-8") != 0 || !f) return -1;
+    fwprintf(f, L"# 基线：安装/维护后重建的实际哈希（SbgCli baseline save 可重算）\n");
+    for (i = 0; i < SBG_BASELINE_ITEM_COUNT; i++) {
+        wchar_t rel[160];
+        wcsncpy_s(rel, ARRAYSIZE(rel), SbgBaselineItems[i], _TRUNCATE);
+        _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\%s", sysroot, rel);
+        if (!SbgSha256File(path, hex, ARRAYSIZE(hex))) continue;
+        fwprintf(f, L"%s|%s\n", hex, rel);
+        wrote++;
+    }
+    if (fflush(f) != 0) { fclose(f); DeleteFileW(tmp); return -1; }
+    fclose(f);
+    if (wrote == 0) { DeleteFileW(tmp); return -1; }   /* 一项都算不出来：宁可不动，也别写空基线 */
+    if (!MoveFileExW(tmp, basePath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp);
+        return -1;
+    }
+    LogW(L"[封章] 自愈：基线缺失，已按内置清单重建 %s（%lu 项）", BASELINE_FILE, wrote);
+    return 0;
+}
+
 static int VerifySealTier(int tier, BOOL LogEach, BOOL BuildIfMissing, ULONG sampleOffset)
 {
     static const wchar_t* tierName[] = { L"根级", L"抽样", L"全量" };
@@ -3278,8 +4084,19 @@ static int VerifySealTier(int tier, BOOL LogEach, BOOL BuildIfMissing, ULONG sam
                         gSealLeaf, SBG_MERKLE_MAX, &savedCount);
     n = SbgMerkleLoad(basePath, gSealLeafAct, SBG_MERKLE_MAX);
     if (n == 0) {
+        /* v2.0：先试着按内置清单重建基线，再继续走"没有封章就建一次"的分支。
+           原来这里无条件 return -1，BuildIfMissing 形同虚设，封章一旦丢了就永远回不来。 */
+        if (BuildIfMissing && SealBootstrapBaseline() == 0) {
+            n = SbgMerkleLoad(basePath, gSealLeafAct, SBG_MERKLE_MAX);
+            if (n > 0) {
+                LogW(L"[封章] 基线已自愈（%lu 项），接着重建封章", n);
+                return SealRebuild(FALSE, LogEach, firstBad, ARRAYSIZE(firstBad));
+            }
+        }
         SealPublishReg(0, 0, 0, NULL, NULL, tier, 0);
-        LogW(L"[封章] 没有可用基线（%s），封章未建立", BASELINE_FILE);
+        LogW(L"[封章] 没有可用基线（%s），封章未建立%s", BASELINE_FILE,
+             BuildIfMissing ? L"：安装目录当前不可写（密封态），进维护模式后执行 SbgCli.exe seal build"
+                            : L"");
         return -1;
     }
 
@@ -3384,6 +4201,68 @@ static ULONG QueryDrvAbi(void)
     return ver;
 }
 
+/* v2.82（G6，方案 B 的服务侧）：把"已重定向源前缀"下发给驱动。
+   驱动在密封/审批快路径上见到这些前缀就放行，交给 NTFS 走 STATUS_REPARSE，
+   真实落点在 cacheroot 里（本来就不受保护）。这是 catroot2 报 0x13 的正解：
+   同卷联接的**第一次** IRP_MJ_CREATE 拿到的还是联接之前的原名，
+   不给它一条放行规则，操作会在第一次就被判死，第二次 CREATE 根本没机会发生。
+
+   下发前提（每一条都必须成立，否则不发）：
+     · 记录的源路径现在确实是重解析点；
+     · 解析出的目标，和记录里的 Dst 完全一致（别人改过的联接不算）；
+     · Dst 位于 gCacheRoot 之下，并且是真实目录（不是又一层联接）。
+   每次 PushDefaultPolicy 都随 ClearPaths=1 重新下发一遍，也就等于每轮自动复核：
+   联接被手工拆掉后，驱动的表会被清空重建，不会一直留着一条放行。 */
+static void PushRedirPrefixes(void)
+{
+    HKEY k;
+    wchar_t names[64][96];
+    DWORD n = 0, i, idx = 0;
+    ULONG sent = 0;
+    size_t rootLen = wcslen(gCacheRoot);
+
+    if (!rootLen) return;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, SBG_BAK_KEY L"\\Links", 0,
+                      KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE, &k) != ERROR_SUCCESS) return;
+    for (;;) {
+        wchar_t nm[96];
+        DWORD cch = ARRAYSIZE(nm);
+        if (n >= ARRAYSIZE(names)) break;
+        if (RegEnumValueW(k, idx++, nm, &cch, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+        if (nm[0] == L'?') continue;                  /* 未接管的展示记录，没有联接 */
+        wcsncpy_s(names[n++], ARRAYSIZE(names[0]), nm, _TRUNCATE);
+    }
+    RegCloseKey(k);
+
+    for (i = 0; i < n; i++) {
+        wchar_t val[SBG_MAX_PATH * 2 + 8], src[SBG_MAX_PATH], dst[SBG_MAX_PATH];
+        wchar_t tgt[SBG_MAX_PATH];
+        wchar_t* bar;
+        SBG_CFG_PATH p;
+
+        if (!RegGetSz(HKEY_LOCAL_MACHINE, SBG_BAK_KEY L"\\Links", names[i], val, ARRAYSIZE(val)))
+            continue;
+        bar = wcschr(val, L'|');
+        if (!bar) continue;
+        *bar = 0;
+        wcsncpy_s(src, ARRAYSIZE(src), val, _TRUNCATE);
+        wcsncpy_s(dst, ARRAYSIZE(dst), bar + 1, _TRUNCATE);
+
+        if (!PathIsReparse(src)) continue;
+        if (!GetJunctionTarget(src, tgt, ARRAYSIZE(tgt))) continue;
+        if (_wcsicmp(tgt, dst) != 0) continue;
+        if (_wcsnicmp(dst, gCacheRoot, rootLen) != 0) continue;
+        if (!PathIsDir(dst)) continue;
+
+        ZeroMemory(&p, sizeof(p));
+        p.Kind = 4;                                   /* 4 = 已重定向前缀（放行） */
+        wcscpy_s(p.Text, SBG_MAX_PATH, src);
+        if (DevIoctl(IOCTL_SBG_ADD_PATH, &p, sizeof(p), NULL, 0, NULL)) sent++;
+        else LogW(L"[缓存] 重定向前缀下发被拒：%s", src);
+    }
+    if (sent) LogW(L"[缓存] 已向驱动下发 %lu 条已重定向前缀（首次 Pre-Create 放行，交给 NTFS 走 STATUS_REPARSE）", sent);
+}
+
 static void PushDefaultPolicy(void)
 {
     SBG_CFG_SET cfg;
@@ -3411,6 +4290,11 @@ static void PushDefaultPolicy(void)
         else
             LogW(L"警告：模式下发失败且读不回驱动状态，本次按配置继续");
     }
+
+    /* v2.82（G6）：清表之后立刻重建"已重定向前缀"。放在分支之前，
+       三条路径（窄口径 / 自定义 / 整树）都要它，否则 catroot2 的首次
+       Pre-Create 在非整树口径下会被判死。 */
+    PushRedirPrefixes();
 
     if (wantFull && !canFull) {
         /* 想整树但驱动还是旧版：退回窄口径，等用户重启把新驱动换上去 */
@@ -3469,10 +4353,17 @@ static void BusCreate(void)
 
     /* 服务以 LocalSystem 运行，若用默认 DACL 建映射，管理员进程往往只拿到
        读权限：面板 OpenFileMappingW(FILE_MAP_ALL_ACCESS) 会直接 ERROR_ACCESS_DENIED
-       变成"服务未连接"。所以显式给 SYSTEM / Administrators 全权、
-       Authenticated Users 只读，保证面板既能看也能回写决策。 */
+       变成"服务未连接"。所以显式给 SYSTEM / Administrators 全权。
+
+       v2.82（G5，外审 Gemini P0-1）：**去掉 Authenticated Users 的读权限**。
+       旧 SDDL 里那句 (A;;GR;;;AU) 让任何已登录用户都能只读映射这块内存，
+       于是每个待审批槽位的 Id 都是公开可读的；配上托盘那条"只认固定魔数、
+       不认发送方"的 WM_COPYDATA 通道，同一会话里的任意低权限进程都能
+       "读到自己的 Id -> 发一条 sbgctl:allow/<id> -> 托盘替我点允许"，
+       全程不弹窗、不提权、不需要用户在场。这是一条实打实的自批提权面。
+       托盘与面板本身都要求管理员权限（要跟驱动打交道），去掉 AU 不影响它们。 */
     if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;AU)",
+            L"D:P(A;;GA;;;SY)(A;;GA;;;BA)",
             SDDL_REVISION_1, &sd, NULL)) {
         sa.nLength = sizeof(sa);
         sa.lpSecurityDescriptor = sd;
@@ -3784,14 +4675,29 @@ static void PublishEvent(PSBG_EVENT ev)
                但审批模式下 kNoAskDeny 名单（CatRoot/CatRoot2 这类"打不开也无害"的探测）
                也走 SBG_OP_SEALED_BLOCK 秒拒，日志就会在审批模式里写"密封模式"，
                取证时看不出当时到底处在哪个模式。按当前实际模式选措辞。 */
-            const wchar_t* why = (gMode == SBG_MODE_SEALED)
+            /* v2.82j（实测 2829）：这里原来用 gMode（配置里"想要"的模式），
+               而真正下发给驱动、真正决定这次拒绝是不是密封态的是 gEffMode。
+               实测就撞上了：驱动在密封态秒拒，日志却写"审批模式：此类路径无需询问"，
+               取证时直接把人带偏（同一份日志里 08:01:30 还是 [审计]）。
+               措辞一律按有效模式。 */
+            const wchar_t* why = ((gEffMode != 0xFFFFFFFF ? gEffMode : gMode) == SBG_MODE_SEALED)
                 ? L"密封模式，直接拒绝"
                 : L"审批模式：此类路径无需询问，直接拒绝";
             /* v2.74s（D01）：同一进程对同一目标的连环拒绝只在第一下留痕 */
             if (DenyDedup(ev->Pid, (ULONG)ev->FileInformationClass, ev->Path, &dup)) {
                 return;
             }
-            if (dup)
+            /* v2.82k：驱动带上来 bit2 时，Path 里装的是**目的地**。
+               日志必须写成"目标 xxx"，否则`[拒绝] 改名 … :: 用户区\a.txt`
+               会被读成误拦（实际拦的是派人往 System32 写）。 */
+            if (ev->Flags & SBG_EVF_DST) {
+                if (dup)
+                    LogW(L"[拒绝] %-10s pid=%lu %s :: 目标 %s（%s；此前 60 秒内同类另有 %lu 次）",
+                         OpName((ULONG)ev->FileInformationClass), ev->Pid, img, ev->Path, why, dup);
+                else
+                    LogW(L"[拒绝] %-10s pid=%lu %s :: 目标 %s（%s）",
+                         OpName((ULONG)ev->FileInformationClass), ev->Pid, img, ev->Path, why);
+            } else if (dup)
                 LogW(L"[拒绝] %-10s pid=%lu %s :: %s（%s；此前 60 秒内同类另有 %lu 次）",
                      OpName((ULONG)ev->FileInformationClass), ev->Pid, img, ev->Path, why, dup);
             else

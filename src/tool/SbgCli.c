@@ -1631,8 +1631,19 @@ static int CmdSealTreeQuick(void)
     {
         FILE* f = _wfopen(treePath, L"r, ccs=UTF-8");
         if (!f) {
-            wprintf(L"整树封章 · 没有（还没建章：SbgCli.exe seal tree build）\n");
-            return 1;
+            wprintf(L"整树封章 · 尚未建立（首次需在维护模式下执行：SbgCli.exe seal tree build）\n");
+            /* v2.0：这里原来返回 1。SbgTreeQuick 是开机计划任务，"还没建章"是一种状态，
+               不是任务执行失败——返回 1 会让任务计划每次开机都记一条 0x1，看着像坏了。
+               改成返回 0，同时把状态明确写进注册表（TreeState=0 + 检查时间）。 */
+            if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\SbgBaselineGuard\\Seal", 0, NULL, 0,
+                                KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &k, NULL) == ERROR_SUCCESS) {
+                DWORD v = (DWORD)time(NULL);
+                RegSetValueExW(k, L"TreeCheckedAt", 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+                v = 0;
+                RegSetValueExW(k, L"TreeState", 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+                RegCloseKey(k);
+            }
+            return 0;
         }
         if (fgetws(line, ARRAYSIZE(line), f)) {
             /* TREE|<root>|<files>|<dirs>|<skipped>|<bytes>|<unix> */

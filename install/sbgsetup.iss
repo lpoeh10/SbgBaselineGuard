@@ -13,8 +13,8 @@
 
 #define MyAppName       "系统基线保护器"
 #define MyAppShort      "SbgBaselineGuard"
-#define MyAppVersion    "2.80a"
-#define MyAppBuild      "2812"
+#define MyAppVersion    "2.0"
+#define MyAppBuild      "3000"
 #define MyAppPublisher  "Doubao Security Tools"
 #define PayloadDir      "..\build\setup\payload"
 
@@ -24,10 +24,10 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion} (build {#MyAppBuild})
 AppPublisher={#MyAppPublisher}
-VersionInfoVersion=2.80.0.2812
+VersionInfoVersion=2.0.0.3000
 VersionInfoDescription={#MyAppName} 安装程序
 VersionInfoProductName={#MyAppName}
-VersionInfoProductVersion=2.80.0.2812
+VersionInfoProductVersion=2.0.0.3000
 DefaultDirName={autopf}\SbgBaselineGuard
 DisableDirPage=yes
 DefaultGroupName={#MyAppName}
@@ -56,10 +56,20 @@ Source: "{#PayloadDir}\install\tscheck.ps1"; Flags: dontcopy
 ; 其余全部投放，保持 bin\ + install\ 结构
 Source: "{#PayloadDir}\*"; DestDir: "{app}\_payload"; \
     Flags: recursesubdirs createallsubdirs ignoreversion
+; v2.82（G14）：救砖脚本必须跟着装到目标机。之前它只躺在源码树 sbgrepair\ 里，
+; 机器真被锁死时用户手上根本没有这个脚本 —— 卸载/修复的最后一道自救手段反而缺席。
+Source: "..\sbgrepair\repair.cmd"; DestDir: "{app}"; Flags: ignoreversion
+; v2.82 实测：卸载入口必须活在 {app} 之外（卸载器删 {app} 时 cmd 读不到脚本）。
+Source: "..\install\uninst.cmd"; DestDir: "{commonappdata}\SbgBaselineGuard"; DestName: "uninst_entry.cmd"; Flags: ignoreversion uninsneveruninstall
+
+[INI]
+; 卸载入口据此找到安装目录（入口本身不在 {app} 里）
+Filename: "{commonappdata}\SbgBaselineGuard\app.ini"; Section: "sbg"; Key: "AppDir"; String: "{app}"
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\SbgPanel.exe"
-Name: "{group}\卸载 {#MyAppName}"; Filename: "{app}\_payload\install\uninst.cmd"
+Name: "{group}\救砖修复（安全模式用）"; Filename: "{app}\repair.cmd"
+Name: "{group}\卸载 {#MyAppName}"; Filename: "{commonappdata}\SbgBaselineGuard\uninst_entry.cmd"; WorkingDir: "{sys}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\SbgPanel.exe"; Tasks: desktopicon
 
 [Tasks]
@@ -191,7 +201,7 @@ begin
       S := '安装完成。' + #13#10 + #13#10 +
            '若防护未生效，先确认：' + #13#10 +
            '  1) 已开启测试签名模式（bcdedit /set testsigning on）并重启；' + #13#10 +
-           '  2) 日志位于 C:\Program Files\SbgBaselineGuard\SbgService.log';
+           '  2) 日志位于 C:\SbgData\logs\SbgService.log';
       WizardForm.FinishedLabel.Caption := S;
       WizardForm.FinishedLabel.Height := ScaleY(80);
     end;
@@ -217,11 +227,20 @@ var
 begin
   Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' +
          '{7C4E1B92-3A6D-4F58-9C21-8E5D2A4B6F03}_is1';
-  Cmd := ExpandConstant('{app}\_payload\install\uninst.cmd');
+  { v2.82 实测：入口不能再放在安装目录里。卸载器删掉安装目录时，正在执行的
+    cmd 就读不到脚本了 —— 实测表现为"卸载其实完全成功，但退出码 1、
+    阶梯拷贝残留在原地"。入口改为随包装到 ProgramData 下的 SbgBaselineGuard，
+    与安装目录同生不共死；安装路径由 INI 段写进 app.ini。 }
+  Cmd := ExpandConstant('{commonappdata}\SbgBaselineGuard\uninst_entry.cmd');
   if not FileExists(Cmd) then
   begin
-    Log('Sbg: WARN uninst.cmd missing, keep default UninstallString');
-    Exit;
+    Log('Sbg: WARN uninst_entry.cmd missing, trying the in-app copy');
+    Cmd := ExpandConstant('{app}\_payload\install\uninst.cmd');
+    if not FileExists(Cmd) then
+    begin
+      Log('Sbg: WARN uninst.cmd missing, keep default UninstallString');
+      Exit;
+    end;
   end;
   if RegWriteStringValue(HKLM, Key, 'UninstallString', '"' + Cmd + '"') then
     Log('Sbg: UninstallString redirected to uninst.cmd')

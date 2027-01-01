@@ -48,7 +48,7 @@ Write-Host "  已导出：$cer"
 
 # 3) 签名
 $targets = @()
-foreach ($n in 'SbgFilter.sys','SbgService.exe','SbgPanel.exe','SbgCli.exe','SbgTray.exe','SbgAct.exe','SbgMsg.dll') {
+foreach ($n in 'SbgFilter.sys','SbgDiskFilter.sys','SbgService.exe','SbgPanel.exe','SbgCli.exe','SbgDiskCtl.exe','SbgTray.exe','SbgAct.exe','SbgMsg.dll') {
     $p = Join-Path $bin $n
     if (Test-Path $p) { $targets += $p }
 }

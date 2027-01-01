@@ -157,9 +157,29 @@ $libUm = @("/LIBPATH:$sdkRoot\Lib\$sdkVer\um\x64",
            "/LIBPATH:$sdkRoot\Lib\$sdkVer\ucrt\x64",
            "/LIBPATH:$msvc\lib\x64")
 
+#--------------------------------------------------------------------------
+#  应用图标资源：build\res\sbg.rc（高清盾牌，由 build\make_ico.ps1 从
+#  setup\sbg_hd.png 生成 setup\sbg.ico）→ rc.exe → obj\sbg.res → 链接进 exe
+#--------------------------------------------------------------------------
+$resArgs = @()
+$rcSrc = Join-Path $root 'build\res\sbg.rc'
+$rcExeEarly = Join-Path $sdkBin 'rc.exe'
+if ((Test-Path -LiteralPath $rcSrc) -and (Test-Path -LiteralPath $rcExeEarly)) {
+    Push-Location (Join-Path $root 'build\res')
+    & $rcExeEarly /nologo /fo "$obj\sbg.res" 'sbg.rc' | Out-Null
+    $rcIconExit = $LASTEXITCODE
+    Pop-Location
+    if ($rcIconExit -eq 0 -and (Test-Path -LiteralPath "$obj\sbg.res")) {
+        $resArgs = @("$obj\sbg.res")
+        Write-Host ("  图标资源: obj\sbg.res ({0:N1} KB)" -f ((Get-Item "$obj\sbg.res").Length/1KB))
+    } else {
+        Write-Host '  [!] rc.exe 编译图标失败，exe 用系统默认图标' -ForegroundColor DarkYellow
+    }
+}
+
 function BuildExe($name, $source, [string[]]$libs, [switch]$Gui,
                   [string[]]$ExtraSources = @(), [string[]]$ExtraLibs = @(),
-                  [switch]$NoAdmin) {
+                  [switch]$NoAdmin, [switch]$Icon) {
     Write-Host ""
     Write-Host "=== $name.exe ===" -ForegroundColor Cyan
     # v2.68（E123）：允许一个 exe 由多个源文件组成（托盘 = 纯 C 主体 + C++/WinRT 通知层）。
@@ -181,21 +201,24 @@ function BuildExe($name, $source, [string[]]$libs, [switch]$Gui,
     # -NoAdmin：GUI 子系统但清单用 asInvoker（SbgAct.exe 要能被协议激活直接拉起，不能弹 UAC）
     $uac = if ($Gui -and -not $NoAdmin) { "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'" }
                   else   { "/MANIFESTUAC:level='asInvoker' uiAccess='false'" }
+    # 图标只塞进面板/托盘（-Icon），别的 exe 不需要，省掉 280 KB 一份的图标资源
+    $linkRes = @()
+    if ($Icon) { $linkRes = $resArgs }
     & $link /nologo $sub $entry /MACHINE:X64 /OPT:REF /OPT:ICF /INCREMENTAL:NO `
             "/MANIFEST:EMBED" $uac `
-            "/OUT:$bin\$name.exe" @objs @libUm @libs @ExtraLibs
+            "/OUT:$bin\$name.exe" @objs @libUm @libs @ExtraLibs @linkRes
     if ($LASTEXITCODE -ne 0) { Fail "$name link failed" }
     Write-Host ("  -> {0} ({1:N1} KB)" -f "$bin\$name.exe", ((Get-Item "$bin\$name.exe").Length/1KB)) -ForegroundColor Green
 }
 
 BuildExe 'SbgService' (Join-Path $src 'service\SbgService.c') @('advapi32.lib','shell32.lib','user32.lib')
-BuildExe 'SbgPanel'   (Join-Path $src 'panel\SbgPanel.c')     @('comctl32.lib','advapi32.lib','shell32.lib','gdi32.lib','user32.lib') -Gui
+BuildExe 'SbgPanel'   (Join-Path $src 'panel\SbgPanel.c')     @('comctl32.lib','advapi32.lib','shell32.lib','gdi32.lib','user32.lib') -Gui -Icon
 BuildExe 'SbgCli'     (Join-Path $src 'tool\SbgCli.c')        @('advapi32.lib','user32.lib')
 # v2.68（E123）：托盘 = 纯 C 主体 + C++/WinRT 系统通知层（toast 带按钮）
 BuildExe 'SbgTray'    (Join-Path $src 'tray\SbgTray.c')       @('shell32.lib','advapi32.lib','user32.lib','ole32.lib','propsys.lib') `
-                      -Gui -ExtraSources @((Join-Path $src 'tray\SbgToast.cpp')) -ExtraLibs @('windowsapp.lib')
+                      -Gui -ExtraSources @((Join-Path $src 'tray\SbgToast.cpp')) -ExtraLibs @('windowsapp.lib') -Icon
 # v2.68（E123）：系统通知按钮的协议激活转发器（asInvoker，点按钮不弹 UAC）
-BuildExe 'SbgAct'     (Join-Path $src 'tray\SbgAct.c')        @('user32.lib') -Gui -NoAdmin
+BuildExe 'SbgAct'     (Join-Path $src 'tray\SbgAct.c')        @('user32.lib','shell32.lib') -Gui -NoAdmin
 
 Copy-Item (Join-Path $src '..\install\admin.manifest') (Join-Path $bin 'SbgPanel.exe.manifest') -Force -ErrorAction SilentlyContinue
 
